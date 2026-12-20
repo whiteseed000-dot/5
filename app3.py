@@ -3334,37 +3334,37 @@ def save_snapshots(history):
 
 SCR_PRESETS = {
     "保守找低基期": {
-        "desc": "N=3、位置 25、振幅 50、波動 35、均量 500、排除破底，清單少但乾淨",
+        "desc": "N=3、位置 25、振幅 50、波動 35、均量 500、排除破底、排除金融股，清單少但乾淨",
         "years": 3, "level_label": "不限",
         "max_pos": 25, "max_amp": 50, "max_vol": 35, "min_avg_vol": 500,
-        "exclude_financial": False, "exclude_breakdown": True,
+        "exclude_financial": True, "exclude_breakdown": True,
         "only_rising": False, "min_score": 50,
         "dividend_only": False, "exclude_risk": False, "min_amount_wan": 0,
         "breakout_only": False, "breakout_vol_confirm": False,
     },
     "平衡": {
-        "desc": "N=3、位置 40、振幅 60、波動 40、均量 1000、排除破底、位階 TL 以下（回測優化預設）",
+        "desc": "N=3、位置 40、振幅 60、波動 40、均量 1000、排除破底、排除金融股、位階 TL 以下（回測優化預設）",
         "years": 3, "level_label": "TL以下",
         "max_pos": 40, "max_amp": 60, "max_vol": 40, "min_avg_vol": 1000,
-        "exclude_financial": False, "exclude_breakdown": True,
+        "exclude_financial": True, "exclude_breakdown": True,
         "only_rising": False, "min_score": 50,
         "dividend_only": False, "exclude_risk": False, "min_amount_wan": 0,
         "breakout_only": False, "breakout_vol_confirm": False,
     },
     "長盤整": {
-        "desc": "N=5、位置 40、振幅 60、波動 40、均量 1000、排除破底、位階 TL 以下，入選較少但回測報酬較佳",
+        "desc": "N=5、位置 40、振幅 60、波動 40、均量 1000、排除破底、排除金融股、位階 TL 以下，入選較少但回測報酬較佳",
         "years": 5, "level_label": "TL以下",
         "max_pos": 40, "max_amp": 60, "max_vol": 40, "min_avg_vol": 1000,
-        "exclude_financial": False, "exclude_breakdown": True,
+        "exclude_financial": True, "exclude_breakdown": True,
         "only_rising": False, "min_score": 50,
         "dividend_only": False, "exclude_risk": False, "min_amount_wan": 0,
         "breakout_only": False, "breakout_vol_confirm": False,
     },
     "找準備起漲": {
-        "desc": "N=3、位置 40、振幅 80、波動 50、均量 500、排除破底，只看起漲分數 50 以上",
+        "desc": "N=3、位置 40、振幅 80、波動 50、均量 500、排除破底、排除金融股，只看起漲分數 50 以上",
         "years": 3, "level_label": "不限",
         "max_pos": 40, "max_amp": 80, "max_vol": 50, "min_avg_vol": 500,
-        "exclude_financial": False, "exclude_breakdown": True,
+        "exclude_financial": True, "exclude_breakdown": True,
         "only_rising": True, "min_score": 50,
         "dividend_only": False, "exclude_risk": False, "min_amount_wan": 0,
         "breakout_only": False, "breakout_vol_confirm": False,
@@ -3742,6 +3742,7 @@ if "screener_metrics" in st.session_state:
             f"均量 ≥{scr_min_avg_vol} 張"
             + (f"、起漲分數 ≥{scr_min_score}" if scr_only_rising else "")
             + (f"、位階 {scr_level_label}" if scr_level_max is not None else "")
+            + ("、排除金融股" if scr_exclude_financial else "")
             + ("、只看有配息" if scr_dividend_only else "")
             + ("、排除利空" if scr_exclude_risk else "")
             + (f"、成交金額 ≥{scr_min_amount_wan:,} 萬" if scr_min_amount_wan > 0 else "")
@@ -4108,11 +4109,6 @@ if "momentum_metrics" in st.session_state and not st.session_state.momentum_metr
             "近60日報酬中位數%": st.column_config.NumberColumn(format="%+.1f%%"),
             "上漲家數比例%": st.column_config.NumberColumn(format="%.0f%%"),
         },
-    )
-    st.markdown("**各產業近60日報酬中位數 %**")
-    st.bar_chart(
-        _rotation.set_index("產業")["近60日報酬中位數%"],
-        horizontal=True,
     )
     _rot_industry = st.selectbox(
         "選擇產業看強勢股",
