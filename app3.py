@@ -1,4 +1,4 @@
-# app3.py（更新版，同步至網站 v1.15.4，不含 v1.9 影子追蹤）
+# app3.py（更新版，同步至網站 v1.16.1，不含 v1.9 影子追蹤）
 # 以你原本的 app3.py 為基礎，新增：
 # 1. 「低基期盤整篩選」：全市場/追蹤清單、盤整年數 N 可調、準備起漲分數
 # 2. 篩選目的選單：保守找低基期 / 平衡（位置40、均量1000、位階TL以下）/
@@ -20,12 +20,16 @@
 #     成交量顯示實際累積量（不標示），估算全日量只用於量比判斷
 # 16. v1.14.0 👀 掉出榜但接近突破追蹤區（距前60日高點 5% 內、掉出原因、
 #     盤中突破即時標記；不改篩選條件、不寫入快照）
-# 17. v1.15.0 🌙 月K低檔盤整候選（尚未突破）：月K低檔長期盤整、接近上緣
+# 17. v1.15.0 🌙 月K低檔盤整候選：月K低檔長期盤整、接近上緣
 #     起漲前預兆評分、盤中即時價同步
 # 18. v1.15.2 月K「包含已起漲」開關（預設關）+「需月均線轉強」開關；
 #     v1.15.3 月K篩選目的切換：保守長盤整/平衡/接近突破/已起漲追蹤/自訂
 # 19. v1.15.4 名稱補正（空白/純數字以官方清單校正）+ nan 防護
 #     （Yahoo 盤中未完成 bar Close=NaN 剔除、退回最後有效收盤）
+# 20. v1.16.0 🪪 個股判讀卡（低基期/掉出榜追蹤/強勢/產業輪動/月K
+#     選股下方共用顯示：狀態/趨勢/位階/型態/殖利率/注意點/觸發與轉弱價）
+# 21. v1.16.1 主畫面圖表下方「顯示個股判讀卡」開關（預設關）；
+#     文字移除（快照儲存說明等），全站不加該類聲明，之後不加
 # 註：v1.15.1 為網站版 screener 模組快取修復，app3 單檔無此問題、無需同步。
 # 註：v1.9 影子追蹤（保守版/量增封頂版對照分數）未同步，僅網站測試；
 #     快照表頭維持 14 欄相容網站版，app3 新快照影子欄留空、舊值透傳保留。
@@ -231,6 +235,32 @@ def _calc_rsi(close, period=14):
 
 
 # 註：v1.9 影子追蹤未同步至 app3（僅網站測試）；快照影子欄位僅相容讀寫、留空。
+
+
+def _daily_trend_fields(df):
+    """個股判讀卡共用日K欄位（強勢/月K metrics 補齊，與低基期同定義）：
+    MA20/季線MA60/年線MA240、RSI14、MACD柱、前60日高點（不含今日）
+    與距其%、近60日低點。df 需含 Close/High/Low 且已去除 NaN 收盤。"""
+    close = df["Close"].astype(float)
+    price = float(close.iloc[-1])
+    def _ma(n):
+        v = close.rolling(n).mean().iloc[-1] if len(close) >= n else np.nan
+        return round(float(v), 2) if pd.notna(v) else None
+    macd_line = (close.ewm(span=12, adjust=False).mean()
+                 - close.ewm(span=26, adjust=False).mean())
+    macd_hist = float((macd_line
+                       - macd_line.ewm(span=9, adjust=False).mean()).iloc[-1])
+    prev_high_60 = (float(df["High"].iloc[-61:-1].max())
+                    if len(df) >= 61 else float(df["High"].max()))
+    return {
+        "MA20": _ma(20), "MA60": _ma(60), "MA240": _ma(240),
+        "RSI14": round(float(_calc_rsi(close, 14).iloc[-1]), 1),
+        "MACD柱": round(macd_hist, 3),
+        "前60日高點": round(prev_high_60, 2),
+        "距前60日高點%": (round((price / prev_high_60 - 1) * 100, 1)
+                          if prev_high_60 > 0 else None),
+        "近60日低點": round(float(df["Low"].tail(60).min()), 2),
+    }
 
 
 def analyze_ticker(df, years, intraday=False):
@@ -488,6 +518,11 @@ def analyze_ticker(df, years, intraday=False):
             and not np.isnan(recent_max_breakout_pct) else None),
         "突破量比": breakout_vol_ratio,
         "破底中": breaking_down,
+        # 個股判讀卡共用欄位（與強勢/月K同定義，沿用本次掃描 metrics）
+        "MA20": round(ma20, 2), "MA60": round(ma60, 2),
+        "MA240": round(ma240, 2) if not np.isnan(ma240) else None,
+        "RSI14": round(rsi14, 1), "MACD柱": round(macd_hist, 3),
+        "近60日低點": round(low_60, 2),
         "資料日期": pd.Timestamp(data_date).strftime("%Y-%m-%d"),
     }
 
@@ -1781,6 +1816,7 @@ def analyze_momentum_ticker(df, intraday=False):
         "近20日報酬%": round(ret_20, 1),
         "近60日報酬%": round(ret_60, 1),
         "觸發訊號": "、".join(signals) if signals else "—",
+        **_daily_trend_fields(df),
         "資料日期": pd.Timestamp(df.index[-1]).strftime("%Y-%m-%d"),
     }
 
@@ -2049,6 +2085,7 @@ def analyze_monthly_base_ticker(df, base_months=36, intraday=False):
         "五線譜位階": level,
         "偏離TL%": tl_dev_pct,
         "觸發訊號": "、".join(signals) if signals else "—",
+        **_daily_trend_fields(df),
         "資料日期": last_date.strftime("%Y-%m-%d"),
     }
 
@@ -3680,6 +3717,268 @@ def get_vix_index():
             print(f"Error: {e}")
             return 0.0
 
+@st.cache_data(ttl=24 * 3600, show_spinner=False)
+def _cached_dividend_info():
+    return fetch_dividend_info()
+
+
+@st.cache_data(ttl=6 * 3600, show_spinner=False)
+def _cached_risk_exclusions():
+    return fetch_risk_exclusions()
+
+
+# ---------- 個股判讀卡（v1.16.0）----------
+# 篩選負責找股票，判讀卡把選中一檔的狀態/趨勢/位階/型態/殖利率/
+# 注意點/下一步觸發與轉弱價一句話講完，方便決定要不要加入追蹤。
+# 規則透明、不預測：狀態/趨勢/位階/觸發價沿用本次掃描 metrics
+# （低基期/強勢/月K/掉出榜追蹤/產業清單共用同一函式，不重掃全市場）；
+# 型態沿用主畫面「🧠 市場型態判讀」同一套 detect_market_pattern +
+# summarize_patterns，只抓選中一檔日K（5 分鐘快取，失敗顯示 — 不擋卡）；
+# 殖利率/利空（處置/全額交割/營收年減逾30%）沿用官方 OpenAPI 快取，
+# 抓取失敗在注意點註明未檢查，不假裝沒事。
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _cached_stock_pattern(ticker, data_date):
+    """選中一檔的市場型態（與主畫面同一判讀）；data_date 進快取鍵，
+    掃描資料更新後型態跟著重算。抓不到/判讀失敗回 None。"""
+    try:
+        data = get_stock_data(ticker, 3.5, "日")
+        if not data:
+            return None
+        df, (slope, _r2) = data
+        if df is None or len(df) < 60:
+            return None
+        patterns = summarize_patterns(detect_market_pattern(df, slope))
+        return " | ".join(patterns) if patterns else "⚪ 無明顯型態"
+    except Exception:
+        return None
+
+
+def _card_num(row, key):
+    try:
+        v = float(row.get(key))
+    except (TypeError, ValueError):
+        return None
+    return None if v != v else v  # NaN -> None，卡上不顯示 nan
+
+
+def _render_stock_card(row):
+    """row：metrics 一列（dict 或 Series，欄位缺漏自動降級顯示 —）。"""
+    row = dict(row)
+    code = str(row.get("代號", ""))
+    name = str(row.get("名稱", ""))
+    industry = str(row.get("產業", "") or "")
+    price = _card_num(row, "現價")
+    ma20, ma60, ma240 = (_card_num(row, "MA20"), _card_num(row, "MA60"),
+                         _card_num(row, "MA240"))
+    rsi = _card_num(row, "RSI14")
+    macd_hist = _card_num(row, "MACD柱")
+    dist60 = _card_num(row, "距前60日高點%")
+    if dist60 is None:
+        dist60 = _card_num(row, "突破幅度%")
+    prev_high60 = _card_num(row, "前60日高點")
+    if prev_high60 is None and price and dist60 is not None \
+            and dist60 > -100:
+        prev_high60 = price / (1 + dist60 / 100)
+    low60 = _card_num(row, "近60日低點")
+    dev_tl = _card_num(row, "偏離TL%")
+    level = str(row.get("五線譜位階", "—") or "—")
+    signals = str(row.get("觸發訊號", "") or "")
+    dist_top = _card_num(row, "距盤整上緣%")
+    month_gain = _card_num(row, "當月漲幅%")
+
+    # 狀態（依序判定，門檻與各篩選既有定義一致）
+    if row.get("突破確認旗標") or (dist60 is not None and dist60 >= 0):
+        state = "🚀 已突破前60日高點"
+        if row.get("突破確認"):
+            state += f"（{row['突破確認']}）"
+    elif dist_top is not None and dist_top > 2:
+        state = f"🚀 已突破月K盤整上緣（{dist_top:+.1f}%）"
+    elif dist60 is not None and dist60 >= -5:
+        state = f"👀 接近突破（距前60日高點 {dist60:+.1f}%）"
+    elif dist_top is not None and dist_top >= -10:
+        state = f"🌙 月K低檔盤整接近上緣（距上緣 {dist_top:+.1f}%）"
+    elif dist_top is not None:
+        state = f"🌙 月K低檔盤整（距上緣 {dist_top:+.1f}%）"
+    elif (_card_num(row, "區間位置%") is not None
+          and _card_num(row, "區間位置%") <= 40
+          and (dev_tl is None or dev_tl < 0)):
+        state = "低檔盤整"
+    elif (price and ma20 and ma60 and ma240
+          and ma20 > ma60 > ma240 and price > ma60):
+        state = "多頭趨勢"
+    elif price and ma60 and ma240 and price < ma60 and price < ma240:
+        state = "弱勢整理（季線、年線之下）"
+    else:
+        state = "整理中"
+
+    # 趨勢：季線/年線上下、均線排列、MACD、RSI（舊掃描快取缺欄位時
+    # 退回觸發訊號文字，並在卡尾註明重新掃描）
+    trend_parts = []
+    if price and ma60:
+        trend_parts.append(
+            f"{'站上' if price > ma60 else '跌破'}季線（MA60 {ma60:.2f}）")
+    if price and ma240:
+        trend_parts.append(
+            f"{'站上' if price > ma240 else '跌破'}年線（MA240 {ma240:.2f}）")
+    if ma20 and ma60 and ma240 and ma20 > ma60 > ma240:
+        trend_parts.append("均線多頭排列")
+    elif "均線糾結後轉強" in signals:
+        trend_parts.append("均線糾結後轉強")
+    elif "均線轉強" in signals or row.get("均線轉強"):
+        trend_parts.append("月均線轉強")
+    if macd_hist is not None:
+        trend_parts.append(
+            f"MACD {'翻紅' if macd_hist > 0 else '翻綠'}（柱 {macd_hist:+.3f}）")
+    if rsi is not None:
+        trend_parts.append(f"RSI {rsi:.0f}")
+    if not trend_parts:
+        trend_parts.append(signals if signals and signals != "—" else "—")
+
+    # 殖利率：低基期結果列已有欄位直接用；其他區塊查官方快取
+    yield_pct = _card_num(row, "殖利率%")
+    yield_txt = None
+    if yield_pct is not None:
+        yield_txt = f"{yield_pct:.2f}%"
+    else:
+        try:
+            _div_info, _div_ok = _cached_dividend_info()
+        except Exception:
+            _div_info, _div_ok = {}, False
+        _d = _div_info.get(code, {}) if _div_ok else {}
+        if _d.get("yield_pct") is not None:
+            yield_txt = f"{float(_d['yield_pct']):.2f}%"
+        elif _d.get("cash") and price:
+            yield_txt = f"{float(_d['cash']) / price * 100:.2f}%"
+        elif code in _div_info:
+            yield_txt = "0.00%（無配息紀錄）"
+        else:
+            yield_txt = "—（無資料）" if _div_ok else "—（股利資料抓取失敗）"
+
+    # 注意點
+    notes = []
+    try:
+        _risk, _risk_ok = _cached_risk_exclusions()
+    except Exception:
+        _risk, _risk_ok = {}, 0
+    if isinstance(_risk, dict) and _risk.get(code):
+        notes.append(f"⚠️ {_risk[code]}")
+    elif not _risk_ok:
+        notes.append("利空清單抓取失敗，處置/全額交割/營收衰退未檢查")
+    if row.get("掉出原因"):
+        notes.append(f"掉出低基期榜：{row['掉出原因']}")
+    if row.get("破底中"):
+        notes.append("破底中（近60日低點貼著區間低點）")
+    if rsi is not None and rsi > 70:
+        notes.append(f"RSI {rsi:.0f} 偏熱")
+    if rsi is not None and rsi < 30:
+        notes.append(f"RSI {rsi:.0f} 超賣")
+    vol_ratio = _card_num(row, "量比20/60")
+    if vol_ratio is not None and vol_ratio < 0.8:
+        notes.append(f"量比 20/60 僅 {vol_ratio:.2f}，量能偏弱")
+    avg_vol = _card_num(row, "20日均量(張)")
+    if avg_vol is not None and avg_vol < 500:
+        notes.append(f"20日均量 {avg_vol:,.0f} 張，流動性偏低")
+    month_vol = _card_num(row, "月量比")
+    if month_vol is not None and month_vol < 1:
+        notes.append(f"月量比 {month_vol:.2f}，當月量能未放大")
+    if month_gain is not None and month_gain > 20:
+        notes.append(f"當月已漲 {month_gain:+.1f}%，屬已起漲、追高風險")
+    if level in ("🟠 偏高", "🔴 天價"):
+        notes.append(f"五線譜位階{level[2:]}，不在低檔")
+    if dist60 is not None and -5 <= dist60 < 0:
+        notes.append(f"距突破還差 {abs(dist60):.1f}%（站上前60日高點才確認）")
+    if not notes:
+        notes.append("無明顯警示（規則檢查範圍內）")
+
+    # 下一步觸發價 / 轉弱價
+    trigger_txt = "—"
+    if prev_high60:
+        gap = (prev_high60 / price - 1) * 100 if price else None
+        trigger_txt = f"前60日高點 {prev_high60:.2f}"
+        if gap is not None:
+            trigger_txt += (f"（距現價 {gap:+.1f}%）" if gap > 0
+                            else "（現價已站上）")
+    base_top = _card_num(row, "盤整上緣")
+    if base_top:
+        trigger_txt += f"；月K盤整上緣 {base_top:.2f}"
+    if price and ma60 and price > ma60:
+        weak_txt = f"跌破季線 MA60 {ma60:.2f} 轉弱"
+    elif low60:
+        weak_txt = f"跌破近60日低點 {low60:.2f} 轉弱"
+        if ma60:
+            weak_txt += f"；站回季線 MA60 {ma60:.2f} 才轉強"
+    elif ma60:
+        weak_txt = f"站回季線 MA60 {ma60:.2f} 才轉強"
+    else:
+        weak_txt = "—"
+
+    pattern = _cached_stock_pattern(
+        str(row.get("ticker", "")), str(row.get("資料日期", "")))
+    price_txt = f"{price:.2f}" if price else "—"
+    st.markdown(
+        f"#### 🪪 個股判讀卡：{code} {name}"
+        + (f"（{industry}）" if industry else ""))
+    st.markdown(f"**狀態**：{state}｜現價 {price_txt}")
+    st.markdown(f"**趨勢**：{'、'.join(trend_parts)}")
+    st.markdown(
+        f"**位階**：{level}"
+        + (f"（偏離TL {dev_tl:+.1f}%）" if dev_tl is not None else ""))
+    st.markdown(f"**型態**：{pattern if pattern else '—（型態判讀資料抓取失敗）'}")
+    st.markdown(f"**殖利率**：{yield_txt}")
+    st.markdown(f"**注意點**：{'；'.join(notes)}")
+    st.markdown(f"**下一步**：觸發價 {trigger_txt}｜轉弱價 {weak_txt}")
+    if ma60 is None and rsi is None:
+        st.caption("目前是舊版掃描快取，重新掃描後判讀欄位才完整。")
+
+
+
+@st.cache_data(ttl=86400, show_spinner=False)
+def _official_stock_industry_map():
+    """上市櫃官方清單 ticker->產業（主畫面判讀卡用，24 小時快取）。"""
+    try:
+        stocks, _status = fetch_tw_stock_list_with_status()
+        return {s["ticker"]: industry_name(s.get("industry", ""))
+                for s in stocks}
+    except Exception:
+        return {}
+
+
+def _render_main_stock_card(ticker, name, use_adjusted_price, use_k_now):
+    """主畫面圖表下方判讀卡：以日K（3.5 年）重算與篩選卡同定義的
+    metrics（analyze_ticker，盤整年數 3 年），共用
+    _render_stock_card 顯示。左側週期切週/月時判讀仍以日K為準，
+    與篩選卡一致；還原股價/即時股價開關跟隨主畫面設定。
+    盤中量比以估算全日量（VolumeEst）計算，與篩選掃描一致。"""
+    data = get_stock_data(ticker, 3.5, "日", use_adjusted_price, use_k_now)
+    if not data:
+        st.caption("個股判讀卡資料抓取失敗。")
+        return
+    df, _trend = data
+    if df is None or df.empty or "Date" not in df.columns:
+        st.caption("個股判讀卡資料抓取失敗。")
+        return
+    card_df = df.set_index("Date").copy()
+    if "VolumeEst" in card_df.columns:
+        card_df["Volume"] = card_df["VolumeEst"].fillna(card_df["Volume"])
+    quote_info = df.attrs.get("quote_info") or {}
+    metrics = analyze_ticker(
+        card_df, 3, intraday=quote_info.get("kind") == "盤中即時")
+    if not metrics:
+        st.caption("歷史資料不足，無法產生個股判讀卡。")
+        return
+    code = ticker.split(".")[0] if ticker.endswith((".TW", ".TWO")) else ticker
+    row = {
+        "代號": code,
+        "名稱": name,
+        "產業": _official_stock_industry_map().get(ticker, ""),
+        "ticker": ticker,
+        **metrics,
+    }
+    _render_stock_card(row)
+
+
 # --- 6. 介面形式恢復 ---
 col_title, col_btn = st.columns([4, 1])
 with col_title:
@@ -4126,6 +4425,11 @@ if result:
         )
     st.plotly_chart(fig, width="stretch")
 
+    if st.toggle("顯示個股判讀卡", value=False,
+                 key="main_stock_card_toggle"):
+        _render_main_stock_card(ticker_input, stock_name,
+                                use_adjusted_price, use_k_now)
+
 # ==================================================
 # 二、Watchlist「共振排行榜」（全收藏掃描）
 # ==================================================
@@ -4439,16 +4743,6 @@ def _get_stock_list():
         return e.stocks, e.status
 
 
-@st.cache_data(ttl=24 * 3600, show_spinner=False)
-def _cached_dividend_info():
-    return fetch_dividend_info()
-
-
-@st.cache_data(ttl=6 * 3600, show_spinner=False)
-def _cached_risk_exclusions():
-    return fetch_risk_exclusions()
-
-
 @st.cache_data(ttl=6 * 3600, show_spinner=False)
 def _cached_history_chunk(stock_tuples, years, auto_adjust=False,
                           cache_version="v1.13-intraday"):
@@ -4539,11 +4833,13 @@ def _add_ticker_to_watchlist(ticker, name):
     save_watchlist_to_google(username, st.session_state.watchlist_dict)
 
 
-def _render_pick_buttons(df, key_prefix, option_labels):
+def _render_pick_buttons(df, key_prefix, option_labels, card_source_df=None):
     """選股下拉 + 載入分析 / 加入追蹤按鈕（比照低基期與強勢突破掃描）。
 
     df 需含「代號」「名稱」「ticker」欄；option_labels 與 df 列對應。
     key_prefix 區分不同清單，避免 widget key 衝突。
+    選股下方共用顯示個股判讀卡；card_source_df 提供完整 metrics 時
+    （如掉出榜追蹤表只有子集欄位）以代號查完整列，追蹤欄位覆蓋其上。
     """
     if df is None or df.empty:
         return
@@ -4585,6 +4881,13 @@ def _render_pick_buttons(df, key_prefix, option_labels):
                 args=(picked["ticker"], picked["名稱"]),
                 key=f"{key_prefix}_add_btn",
             )
+    _card_row = dict(picked)
+    if card_source_df is not None and not card_source_df.empty:
+        _match = card_source_df[
+            card_source_df["代號"].astype(str) == str(picked["代號"])]
+        if not _match.empty:
+            _card_row = {**dict(_match.iloc[0]), **_card_row}
+    _render_stock_card(_card_row)
 
 
 # --- 每日篩選快照儲存 ---
@@ -5097,41 +5400,8 @@ if "screener_metrics" in st.session_state:
                 f"{row['代號']} {row['名稱']}（起漲分數 {row['起漲分數']}）"
                 for _, row in filtered.iterrows()
             ]
-            pick_idx = st.selectbox(
-                "選擇一檔載入五線譜分析或加入追蹤",
-                options=range(len(pick_options)),
-                format_func=lambda i: pick_options[i],
-            )
-            picked = filtered.iloc[pick_idx]
-            btn_col1, btn_col2 = st.columns(2)
-            with btn_col1:
-                st.button(
-                    f"📈 載入 {picked['代號']} {picked['名稱']} 分析",
-                    on_click=_load_ticker_into_analysis,
-                    args=(picked["ticker"],),
-                )
-            with btn_col2:
-                _picked_ticker = str(picked["ticker"])
-                _picked_code = str(picked["代號"])
-                _watchlist_codes = {
-                    str(t).split(".")[0]
-                    for t in st.session_state.watchlist_dict
-                }
-                _already_tracked = (
-                    _picked_ticker in st.session_state.watchlist_dict
-                    or _picked_code in _watchlist_codes
-                )
-                if _already_tracked:
-                    st.button(
-                        f"✅ {picked['代號']} {picked['名稱']} 已在追蹤清單",
-                        disabled=True,
-                    )
-                else:
-                    st.button(
-                        f"➕ 將 {picked['代號']} {picked['名稱']} 加入追蹤",
-                        on_click=_add_ticker_to_watchlist,
-                        args=(picked["ticker"], picked["名稱"]),
-                    )
+            _render_pick_buttons(
+                filtered.reset_index(drop=True), "scr", pick_options)
 
         # ---------- 每日篩選快照變化 ----------
         st.markdown("### 🗂️ 每日篩選快照變化")
@@ -5216,20 +5486,8 @@ if "screener_metrics" in st.session_state:
             else:
                 _history = upsert_snapshot(_history, _current_snap)
                 _storage_label = save_snapshots(_history)
-                st.caption(f"已儲存本次快照（資料日期 {data_date}，儲存：{_storage_label}）。"
-                           "同一天用相同條件重跑會覆蓋當日快照，不重複累計。")
         _diff = compare_snapshot(_history, _current_snap)
-        st.caption(
-            f"快照條件：{_snap_summary}｜儲存方式：{_storage_label}"
-            + ("" if _storage_label == "Google Sheets"
-               else "（未設定 Google Sheets secrets，快照只存在本次連線，網站重啟後消失）")
-            + "。調整門檻後請再按一次「開始篩選」才會存新快照；"
-              "不同條件的快照分開比較，連續入選指連續快照次數。"
-        )
-        st.caption(
-            "收盤突破確認標記（🚀）一併記錄進快照，累積驗證突破後報酬；"
-            "盤中突破（即時）只即時標示、不寫入快照。"
-        )
+        st.caption(f"快照條件：{_snap_summary}")
         if _diff["prev_date"] is None:
             if _intraday_applied:
                 st.info("目前條件下尚無收盤快照可比對；收盤後用相同條件跑一次"
@@ -5338,6 +5596,7 @@ if "screener_metrics" in st.session_state:
                 )
                 _render_pick_buttons(
                     _tracking, "dropped_tracking",
+                    card_source_df=metrics_df, option_labels=
                     [f"{r['代號']} {r['名稱']}（距前60日高點 "
                      f"{r['距前60日高點%']:+.1f}%）"
                      for _, r in _tracking.iterrows()],
@@ -5410,7 +5669,7 @@ if "screener_metrics" in st.session_state:
                 st.caption(
                     f"共 {len(bt_detail)} 個樣本（同一檔在不同時間點會重複計入，"
                     "時間點彼此重疊）；股票清單為目前上市櫃名單，已下市股票不在內，"
-                    "報酬未計交易成本與股利。樣本少時結論不穩定，僅供參考、不是投資建議。"
+                    "報酬未計交易成本與股利。樣本少時結論不穩定。"
                 )
                 with st.expander("看回測明細（依報酬排序）"):
                     st.dataframe(
@@ -5585,44 +5844,8 @@ if "momentum_metrics" in st.session_state:
                 f"{row['代號']} {row['名稱']}（強度 {row['強度分數']}）"
                 for _, row in _mom_strong.iterrows()
             ]
-            _mom_pick_idx = st.selectbox(
-                "選擇一檔載入五線譜分析或加入追蹤",
-                options=range(len(_mom_options)),
-                format_func=lambda i: _mom_options[i],
-                key="mom_pick",
-            )
-            _mom_picked = _mom_strong.iloc[_mom_pick_idx]
-            _mom_btn1, _mom_btn2 = st.columns(2)
-            with _mom_btn1:
-                st.button(
-                    f"📈 載入 {_mom_picked['代號']} {_mom_picked['名稱']} 分析",
-                    on_click=_load_ticker_into_analysis,
-                    args=(_mom_picked["ticker"],),
-                    key="mom_load_btn",
-                )
-            with _mom_btn2:
-                _mom_ticker = str(_mom_picked["ticker"])
-                _mom_code = str(_mom_picked["代號"])
-                _mom_tracked = (
-                    _mom_ticker in st.session_state.watchlist_dict
-                    or _mom_code in {
-                        str(t).split(".")[0]
-                        for t in st.session_state.watchlist_dict
-                    }
-                )
-                if _mom_tracked:
-                    st.button(
-                        f"✅ {_mom_picked['代號']} {_mom_picked['名稱']} 已在追蹤清單",
-                        disabled=True,
-                        key="mom_add_btn_disabled",
-                    )
-                else:
-                    st.button(
-                        f"➕ 將 {_mom_picked['代號']} {_mom_picked['名稱']} 加入追蹤",
-                        on_click=_add_ticker_to_watchlist,
-                        args=(_mom_picked["ticker"], _mom_picked["名稱"]),
-                        key="mom_add_btn",
-                    )
+            _render_pick_buttons(
+                _mom_strong.reset_index(drop=True), "mom", _mom_options)
 
 # ---------- 產業輪動（共用上方全市場掃描資料） ----------
 st.divider()
@@ -5738,7 +5961,7 @@ else:
 
 # ---------- 月K低檔長期盤整、尚未突破候選 ----------
 st.divider()
-st.markdown("## 🌙 月K低檔盤整候選（尚未突破）")
+st.markdown("## 🌙 月K低檔盤整候選")
 st.caption(
     "找月K早期高點大跌後、低檔盤整多年、月均線糾結走平，"
     "目前接近盤整上緣但還沒出現起漲長紅K的候選股：短月均線上彎、"
