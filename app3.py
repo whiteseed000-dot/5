@@ -1,4 +1,4 @@
-# app3.py（更新版，同步至網站 v1.16.1，不含 v1.9 影子追蹤）
+# app3.py（更新版，同步至網站 v1.16.2，不含 v1.9 影子追蹤）
 # 以你原本的 app3.py 為基礎，新增：
 # 1. 「低基期盤整篩選」：全市場/追蹤清單、盤整年數 N 可調、準備起漲分數
 # 2. 篩選目的選單：保守找低基期 / 平衡（位置40、均量1000、位階TL以下）/
@@ -30,6 +30,9 @@
 #     選股下方共用顯示：狀態/趨勢/位階/型態/殖利率/注意點/觸發與轉弱價）
 # 21. v1.16.1 主畫面圖表下方「顯示個股判讀卡」開關（預設關）；
 #     文字移除（快照儲存說明等），全站不加該類聲明，之後不加
+# 22. v1.16.2 判讀卡開啟速度優化（判讀定義/顯示文字不變）：官方端點
+#     平行抓取、名稱/產業共用同一份快取、主畫面日K 3.5 年重用已載入
+#     df/型態、metrics 依代號+資料日期快取
 # 註：v1.15.1 為網站版 screener 模組快取修復，app3 單檔無此問題、無需同步。
 # 註：v1.9 影子追蹤（保守版/量增封頂版對照分數）未同步，僅網站測試；
 #     快照表頭維持 14 欄相容網站版，app3 新快照影子欄留空、舊值透傳保留。
@@ -45,6 +48,7 @@ import pandas as pd
 import numpy as np
 from scipy import stats
 import plotly.graph_objects as go
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timedelta
 import time
 import random
@@ -125,6 +129,28 @@ def _fetch_json_retry(url, attempts=3, timeout=30, delays=(1, 3)):
     raise last_exc
 
 
+def _fetch_json_parallel(urls):
+    """多個官方 OpenAPI 端點平行抓取（v1.16.2 判讀卡冷開啟優化）。
+
+    回傳與 urls 同序的 list[(data, ok)]：成功 (資料, True)、
+    失敗 (None, False)。呼叫端仍依原順序套用結果，定義/優先序不變，
+    只是冷抓取時間由各端點循序相加改為約等於最慢的一個端點。
+    """
+    def _one(url):
+        try:
+            data = _fetch_json(url)
+        except Exception:
+            return None, False
+        # 這些端點都應回傳 list；格式異常視同抓取失敗降級（與循序版
+        # 套用時拋例外被 catch 的結果相同）
+        return (data, True) if isinstance(data, list) else (None, False)
+
+    if len(urls) <= 1:
+        return [_one(u) for u in urls]
+    with ThreadPoolExecutor(max_workers=len(urls)) as pool:
+        return list(pool.map(_one, urls))
+
+
 def _parse_twse_list(rows):
     stocks = []
     for row in rows:
@@ -198,15 +224,19 @@ def fetch_tw_stock_list_with_status():
     status 為 universe_status() 的完整性檢查結果。
     任一來源重試後仍失敗時只回傳另一邊，status.complete 為 False。
     """
-    stocks = []
-    try:
-        stocks += _parse_twse_list(_fetch_json_retry(TWSE_LIST_URL))
-    except Exception:
-        pass
-    try:
-        stocks += _parse_tpex_list(_fetch_json_retry(TPEX_LIST_URL))
-    except Exception:
-        pass
+    # 上市/上櫃平行抓取（各自仍重試 3 次），套用順序不變（上市在前）
+    def _fetch_list(url, parser):
+        try:
+            return parser(_fetch_json_retry(url))
+        except Exception:
+            return []
+
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        twse_future = pool.submit(_fetch_list, TWSE_LIST_URL,
+                                  _parse_twse_list)
+        tpex_future = pool.submit(_fetch_list, TPEX_LIST_URL,
+                                  _parse_tpex_list)
+        stocks = twse_future.result() + tpex_future.result()
 
     # 去重（同一代號只留第一筆）
     seen = set()
@@ -2217,8 +2247,13 @@ def fetch_dividend_info():
             cur["yield_pct"] = yield_pct
         cur["has_dividend"] = cur["cash"] + cur["stock"] > 0
 
-    try:
-        for row in _fetch_json(TWSE_DIVIDEND_URL):
+    # 三個主要端點平行抓取，仍依原順序套用（上市股利→上市殖利率→
+    # 上櫃殖利率），ok 語意與循序版相同：任一來源成功即 True
+    (twse_div_rows, twse_div_ok), (twse_yield_rows, twse_yield_ok), \
+        (tpex_yield_rows, tpex_yield_ok) = _fetch_json_parallel(
+            [TWSE_DIVIDEND_URL, TWSE_YIELD_URL, TPEX_YIELD_URL])
+    if twse_div_ok:
+        for row in twse_div_rows:
             put(
                 str(row.get("公司代號", "")).strip(),
                 _sum_fields(row, [
@@ -2233,18 +2268,14 @@ def fetch_dividend_info():
                 ]),
             )
         ok = True
-    except Exception:
-        pass
-    try:
-        for row in _fetch_json(TWSE_YIELD_URL):
+    if twse_yield_ok:
+        for row in twse_yield_rows:
             code = str(row.get("Code", "")).strip()
             if code in info:
                 info[code]["yield_pct"] = _to_float(row.get("DividendYield"))
         ok = True
-    except Exception:
-        pass
-    try:
-        for row in _fetch_json(TPEX_YIELD_URL):
+    if tpex_yield_ok:
+        for row in tpex_yield_rows:
             put(
                 str(row.get("SecuritiesCompanyCode", "")).strip(),
                 _to_float(row.get("DividendPerShare")),
@@ -2252,7 +2283,7 @@ def fetch_dividend_info():
                 _to_float(row.get("YieldRatio")),
             )
         ok = True
-    except Exception:
+    else:
         # 備援：上櫃股利彙總（資料較舊，取每檔最新股利年度）
         try:
             latest = {}
@@ -2307,49 +2338,48 @@ def fetch_risk_exclusions():
     excluded = {}
     ok_sources = 0
 
-    try:
-        for row in _fetch_json(TWSE_PUNISH_URL):
+    # 六個端點平行抓取，仍依原順序套用（setdefault 優先序不變：
+    # 處置中 > 變更交易/全額交割 > 營收年減逾30%）
+    fetched = _fetch_json_parallel([
+        TWSE_PUNISH_URL, TPEX_DISPOSAL_URL, TWSE_ALTERED_URL,
+        TPEX_CMODE_URL, TWSE_REVENUE_URL, TPEX_REVENUE_URL,
+    ])
+    (punish_rows, punish_ok), (disposal_rows, disposal_ok), \
+        (altered_rows, altered_ok), (cmode_rows, cmode_ok) = fetched[:4]
+    if punish_ok:
+        for row in punish_rows:
             code = str(row.get("Code", "")).strip()
             if code and _disposition_active(row.get("DispositionPeriod"), today):
                 excluded.setdefault(code, "處置中")
         ok_sources += 1
-    except Exception:
-        pass
-    try:
-        for row in _fetch_json(TPEX_DISPOSAL_URL):
+    if disposal_ok:
+        for row in disposal_rows:
             code = str(row.get("SecuritiesCompanyCode", "")).strip()
             if code and _disposition_active(row.get("DispositionPeriod"), today):
                 excluded.setdefault(code, "處置中")
         ok_sources += 1
-    except Exception:
-        pass
-    try:
-        for row in _fetch_json(TWSE_ALTERED_URL):
+    if altered_ok:
+        for row in altered_rows:
             code = str(row.get("Code", "")).strip()
             if code:
                 excluded.setdefault(code, "變更交易/全額交割")
         ok_sources += 1
-    except Exception:
-        pass
-    try:
-        for row in _fetch_json(TPEX_CMODE_URL):
+    if cmode_ok:
+        for row in cmode_rows:
             code = str(row.get("SecuritiesCompanyCode", "")).strip()
             if code and str(row.get("AlteredTrading", "")).strip() in ("Y", "Ｙ"):
                 excluded.setdefault(code, "變更交易/全額交割")
         ok_sources += 1
-    except Exception:
-        pass
-    for url in (TWSE_REVENUE_URL, TPEX_REVENUE_URL):
-        try:
-            for row in _fetch_json(url):
-                code = str(row.get("公司代號", "")).strip()
-                yoy_raw = row.get("營業收入-去年同月增減(%)")
-                if code and yoy_raw not in (None, "", "-"):
-                    if _to_float(yoy_raw) < REVENUE_DECLINE_LIMIT:
-                        excluded.setdefault(code, "營收年減逾30%")
-            ok_sources += 1
-        except Exception:
-            pass
+    for revenue_rows, revenue_ok in fetched[4:]:
+        if not revenue_ok:
+            continue
+        for row in revenue_rows:
+            code = str(row.get("公司代號", "")).strip()
+            yoy_raw = row.get("營業收入-去年同月增減(%)")
+            if code and yoy_raw not in (None, "", "-"):
+                if _to_float(yoy_raw) < REVENUE_DECLINE_LIMIT:
+                    excluded.setdefault(code, "營收年減逾30%")
+        ok_sources += 1
     return excluded, ok_sources
 
 
@@ -2389,14 +2419,24 @@ DEFAULT_WATCHLIST = {
 }
 
 
-@st.cache_data(ttl=86400)
-def _official_stock_name_map():
-    """上市櫃官方清單代號->名稱（名稱校正用，24 小時快取）。"""
+@st.cache_data(ttl=86400, show_spinner=False)
+def _official_stock_maps():
+    """上市櫃官方清單一次抓取，同時產出代號->名稱與代號->產業
+    （24 小時快取）。v1.16.2 前名稱/產業各一份快取，冷啟動時同一份
+    官方清單會抓兩次，是判讀卡冷開啟慢的原因之一。"""
     try:
         stocks, _status = fetch_tw_stock_list_with_status()
-        return {s["ticker"]: s["name"] for s in stocks if s.get("name")}
     except Exception:
-        return {}
+        return {}, {}
+    name_map = {s["ticker"]: s["name"] for s in stocks if s.get("name")}
+    industry_map = {s["ticker"]: industry_name(s.get("industry", ""))
+                    for s in stocks}
+    return name_map, industry_map
+
+
+def _official_stock_name_map():
+    """上市櫃官方清單代號->名稱（名稱校正用）。"""
+    return _official_stock_maps()[0]
 
 def _is_valid_stock_name(name):
     name = str(name or "").strip()
@@ -3734,8 +3774,9 @@ def _cached_risk_exclusions():
 # （低基期/強勢/月K/掉出榜追蹤/產業清單共用同一函式，不重掃全市場）；
 # 型態沿用主畫面「🧠 市場型態判讀」同一套 detect_market_pattern +
 # summarize_patterns，只抓選中一檔日K（5 分鐘快取，失敗顯示 — 不擋卡）；
+# 主畫面判讀卡在日K 3.5 年時重用主畫面已載入 df/型態不重抓（v1.16.2）；
 # 殖利率/利空（處置/全額交割/營收年減逾30%）沿用官方 OpenAPI 快取，
-# 抓取失敗在注意點註明未檢查，不假裝沒事。
+# 冷快取時平行抓取，抓取失敗在注意點註明未檢查，不假裝沒事。
 
 
 @st.cache_data(ttl=300, show_spinner=False)
@@ -3763,8 +3804,13 @@ def _card_num(row, key):
     return None if v != v else v  # NaN -> None，卡上不顯示 nan
 
 
-def _render_stock_card(row):
-    """row：metrics 一列（dict 或 Series，欄位缺漏自動降級顯示 —）。"""
+def _render_stock_card(row, pattern_text=None, pattern_provided=False,
+                       dividend_info=None, risk_info=None):
+    """row：metrics 一列（dict 或 Series，欄位缺漏自動降級顯示 —）。
+    pattern_provided=True 時型態文字由呼叫端以已載入資料算好傳入，
+    不再重抓歷史；dividend_info/risk_info 為呼叫端平行預抓的
+    (資料, ok) tuple，未提供時在此平行抓取（冷快取時兩組官方
+    OpenAPI 不再循序等待）。顯示定義與文字不變。"""
     row = dict(row)
     code = str(row.get("代號", ""))
     name = str(row.get("名稱", ""))
@@ -3836,16 +3882,34 @@ def _render_stock_card(row):
     if not trend_parts:
         trend_parts.append(signals if signals and signals != "—" else "—")
 
-    # 殖利率：低基期結果列已有欄位直接用；其他區塊查官方快取
+    # 股利/利空官方資料：呼叫端未預抓時平行抓取（各自仍走原快取，
+    # 冷快取時不再循序等兩組 OpenAPI）；殖利率欄位已有值時不抓股利
     yield_pct = _card_num(row, "殖利率%")
+    if dividend_info is None and yield_pct is None and risk_info is None:
+        with ThreadPoolExecutor(max_workers=2) as _pool:
+            _div_future = _pool.submit(_cached_dividend_info)
+            _risk_future = _pool.submit(_cached_risk_exclusions)
+            try:
+                dividend_info = _div_future.result()
+            except Exception:
+                dividend_info = ({}, False)
+            try:
+                risk_info = _risk_future.result()
+            except Exception:
+                risk_info = ({}, 0)
+
+    # 殖利率：低基期結果列已有欄位直接用；其他區塊查官方快取
     yield_txt = None
     if yield_pct is not None:
         yield_txt = f"{yield_pct:.2f}%"
     else:
-        try:
-            _div_info, _div_ok = _cached_dividend_info()
-        except Exception:
-            _div_info, _div_ok = {}, False
+        if dividend_info is not None:
+            _div_info, _div_ok = dividend_info
+        else:
+            try:
+                _div_info, _div_ok = _cached_dividend_info()
+            except Exception:
+                _div_info, _div_ok = {}, False
         _d = _div_info.get(code, {}) if _div_ok else {}
         if _d.get("yield_pct") is not None:
             yield_txt = f"{float(_d['yield_pct']):.2f}%"
@@ -3858,10 +3922,13 @@ def _render_stock_card(row):
 
     # 注意點
     notes = []
-    try:
-        _risk, _risk_ok = _cached_risk_exclusions()
-    except Exception:
-        _risk, _risk_ok = {}, 0
+    if risk_info is not None:
+        _risk, _risk_ok = risk_info
+    else:
+        try:
+            _risk, _risk_ok = _cached_risk_exclusions()
+        except Exception:
+            _risk, _risk_ok = {}, 0
     if isinstance(_risk, dict) and _risk.get(code):
         notes.append(f"⚠️ {_risk[code]}")
     elif not _risk_ok:
@@ -3914,7 +3981,7 @@ def _render_stock_card(row):
     else:
         weak_txt = "—"
 
-    pattern = _cached_stock_pattern(
+    pattern = pattern_text if pattern_provided else _cached_stock_pattern(
         str(row.get("ticker", "")), str(row.get("資料日期", "")))
     price_txt = f"{price:.2f}" if price else "—"
     st.markdown(
@@ -3934,49 +4001,123 @@ def _render_stock_card(row):
 
 
 
-@st.cache_data(ttl=86400, show_spinner=False)
 def _official_stock_industry_map():
-    """上市櫃官方清單 ticker->產業（主畫面判讀卡用，24 小時快取）。"""
+    """上市櫃官方清單 ticker->產業（主畫面判讀卡用，與名稱共用同一份
+    24 小時快取，不再重抓官方清單）。"""
+    return _official_stock_maps()[1]
+
+
+@st.cache_data(ttl=300, show_spinner=False)
+def _cached_main_card_metrics(ticker, data_date, quote_datetime,
+                              last_close, n_rows, use_adjusted_price,
+                              use_k_now, _card_df, _intraday):
+    """主畫面判讀卡 metrics 快取（5 分鐘，與歷史日K快取同壽命）：
+    以代號+資料日期+取價時間+最新收盤為鍵，開關切換/重跑不重算；
+    盤中取價時間或收盤變動即自動重算。_card_df 不進快取鍵，
+    由呼叫端保證與鍵對應同一份資料。"""
+    return analyze_ticker(_card_df, 3, intraday=_intraday)
+
+
+def _pattern_text_from_df(df, slope, patterns=None):
+    """以已載入日K算型態文字，與 _cached_stock_pattern 同定義
+    （summarize_patterns(detect_market_pattern)），不重抓歷史。
+    資料不足/判讀失敗回 None，卡上顯示 —。"""
     try:
-        stocks, _status = fetch_tw_stock_list_with_status()
-        return {s["ticker"]: industry_name(s.get("industry", ""))
-                for s in stocks}
+        if df is None or len(df) < 60:
+            return None
+        if patterns is None:
+            patterns = detect_market_pattern(df, slope)
+        summarized = summarize_patterns(patterns)
+        return " | ".join(summarized) if summarized else "⚪ 無明顯型態"
     except Exception:
-        return {}
+        return None
 
 
-def _render_main_stock_card(ticker, name, use_adjusted_price, use_k_now):
+def _render_main_stock_card(ticker, name, use_adjusted_price, use_k_now,
+                            main_df=None, main_slope=None,
+                            main_patterns=None):
     """主畫面圖表下方判讀卡：以日K（3.5 年）重算與篩選卡同定義的
     metrics（analyze_ticker，盤整年數 3 年），共用
     _render_stock_card 顯示。左側週期切週/月時判讀仍以日K為準，
     與篩選卡一致；還原股價/即時股價開關跟隨主畫面設定。
-    盤中量比以估算全日量（VolumeEst）計算，與篩選掃描一致。"""
-    data = get_stock_data(ticker, 3.5, "日", use_adjusted_price, use_k_now)
-    if not data:
-        st.caption("個股判讀卡資料抓取失敗。")
-        return
-    df, _trend = data
-    if df is None or df.empty or "Date" not in df.columns:
-        st.caption("個股判讀卡資料抓取失敗。")
-        return
-    card_df = df.set_index("Date").copy()
-    if "VolumeEst" in card_df.columns:
-        card_df["Volume"] = card_df["VolumeEst"].fillna(card_df["Volume"])
-    quote_info = df.attrs.get("quote_info") or {}
-    metrics = analyze_ticker(
-        card_df, 3, intraday=quote_info.get("kind") == "盤中即時")
-    if not metrics:
-        st.caption("歷史資料不足，無法產生個股判讀卡。")
-        return
-    code = ticker.split(".")[0] if ticker.endswith((".TW", ".TWO")) else ticker
-    row = {
-        "代號": code,
-        "名稱": name,
-        "產業": _official_stock_industry_map().get(ticker, ""),
-        "ticker": ticker,
-        **metrics,
-    }
-    _render_stock_card(row)
+    盤中量比以估算全日量（VolumeEst）計算，與篩選掃描一致。
+
+    v1.16.2 速度優化（定義/顯示不變）：主畫面已是日K 3.5 年時直接
+    重用其 df/斜率/型態，不再重跑 get_stock_data（含未快取的即時價
+    抓取與整套指標重算）；產業/股利/利空三組官方資料平行預抓，
+    且與取價重疊；metrics 依代號+資料日期快取。"""
+    # 官方資料平行預抓，與下方取價/運算重疊；失敗降級與原路徑相同
+    _pool = ThreadPoolExecutor(max_workers=3)
+    _industry_future = _pool.submit(_official_stock_industry_map)
+    _dividend_future = _pool.submit(_cached_dividend_info)
+    _risk_future = _pool.submit(_cached_risk_exclusions)
+    try:
+        if main_df is not None:
+            df, slope = main_df, main_slope
+        else:
+            data = get_stock_data(ticker, 3.5, "日",
+                                  use_adjusted_price, use_k_now)
+            if not data:
+                st.caption("個股判讀卡資料抓取失敗。")
+                return
+            df, (slope, _r2) = data
+        if df is None or df.empty or "Date" not in df.columns:
+            st.caption("個股判讀卡資料抓取失敗。")
+            return
+        card_df = df.set_index("Date").copy()
+        if "VolumeEst" in card_df.columns:
+            card_df["Volume"] = card_df["VolumeEst"].fillna(
+                card_df["Volume"])
+        quote_info = df.attrs.get("quote_info") or {}
+        metrics = _cached_main_card_metrics(
+            ticker,
+            pd.Timestamp(df["Date"].iloc[-1]).strftime("%Y-%m-%d"),
+            str(quote_info.get("datetime", "")),
+            float(df["Close"].iloc[-1]),
+            len(df),
+            use_adjusted_price,
+            use_k_now,
+            card_df,
+            quote_info.get("kind") == "盤中即時",
+        )
+        if not metrics:
+            st.caption("歷史資料不足，無法產生個股判讀卡。")
+            return
+        # 型態原定義以未還原+即時價日K判讀（_cached_stock_pattern
+        # 預設參數）；主畫面設定相同時直接用已載入 df/型態，
+        # 設定不同時維持原快取路徑，不改變判讀定義
+        if not use_adjusted_price and use_k_now:
+            pattern_text = _pattern_text_from_df(df, slope, main_patterns)
+            pattern_provided = True
+        else:
+            pattern_text, pattern_provided = None, False
+        try:
+            industry_map = _industry_future.result()
+        except Exception:
+            industry_map = {}
+        try:
+            dividend_info = _dividend_future.result()
+        except Exception:
+            dividend_info = ({}, False)
+        try:
+            risk_info = _risk_future.result()
+        except Exception:
+            risk_info = ({}, 0)
+        code = (ticker.split(".")[0]
+                if ticker.endswith((".TW", ".TWO")) else ticker)
+        row = {
+            "代號": code,
+            "名稱": name,
+            "產業": industry_map.get(ticker, ""),
+            "ticker": ticker,
+            **metrics,
+        }
+        _render_stock_card(row, pattern_text=pattern_text,
+                           pattern_provided=pattern_provided,
+                           dividend_info=dividend_info,
+                           risk_info=risk_info)
+    finally:
+        _pool.shutdown(wait=False)
 
 
 # --- 6. 介面形式恢復 ---
@@ -4427,8 +4568,17 @@ if result:
 
     if st.toggle("顯示個股判讀卡", value=False,
                  key="main_stock_card_toggle"):
-        _render_main_stock_card(ticker_input, stock_name,
-                                use_adjusted_price, use_k_now)
+        # 主畫面已是日K 3.5 年時，其 df/斜率/型態與判讀卡原取價
+        # 參數完全相同，直接重用不重抓；週/月K或年數不同時判讀卡
+        # 自行以日K 3.5 年取價（定義不變）
+        if time_frame == "日" and years_input == 3.5:
+            _render_main_stock_card(ticker_input, stock_name,
+                                    use_adjusted_price, use_k_now,
+                                    main_df=df, main_slope=slope,
+                                    main_patterns=patterns)
+        else:
+            _render_main_stock_card(ticker_input, stock_name,
+                                    use_adjusted_price, use_k_now)
 
 # ==================================================
 # 二、Watchlist「共振排行榜」（全收藏掃描）
