@@ -1,4 +1,4 @@
-# app3.py（更新版，同步至網站 v1.16.2，不含 v1.9 影子追蹤）
+# app3.py（更新版，同步至網站 v1.17.2，不含 v1.9 影子追蹤）
 # 以你原本的 app3.py 為基礎，新增：
 # 1. 「低基期盤整篩選」：全市場/追蹤清單、盤整年數 N 可調、準備起漲分數
 # 2. 篩選目的選單：保守找低基期 / 平衡（位置40、均量1000、位階TL以下）/
@@ -33,6 +33,11 @@
 # 22. v1.16.2 判讀卡開啟速度優化（判讀定義/顯示文字不變）：官方端點
 #     平行抓取、名稱/產業共用同一份快取、主畫面日K 3.5 年重用已載入
 #     df/型態、metrics 依代號+資料日期快取
+# 23. v1.17.0 📉 跌深反彈候選：上升趨勢股突然跌深（斜率為正、
+#     位階 TL-1SD 以下、近120日大幅回檔）；五模式切換、盤中即時價、
+#     不寫每日快照。v1.17.1 跌深中改 TL-2SD 以下（z≤-2）＋空結果修復；
+#     v1.17.2「近120日曾跌破 TL-2SD」開關（preset 鎖定開啟、自訂可關、
+#     結果表「近120日最低z」欄、歷史不足但現 z≤-2 放行）＋月K/跌深反彈分隔線
 # 註：v1.15.1 為網站版 screener 模組快取修復，app3 單檔無此問題、無需同步。
 # 註：v1.9 影子追蹤（保守版/量增封頂版對照分數）未同步，僅網站測試；
 #     快照表頭維持 14 欄相容網站版，app3 新快照影子欄留空、舊值透傳保留。
@@ -2212,6 +2217,307 @@ TPEX_CMODE_URL = "https://www.tpex.org.tw/openapi/v1/tpex_cmode"
 
 REVENUE_DECLINE_LIMIT = -30.0  # 近一月營收年增 < -30% 視為重大利空
 
+
+
+# 跌深反彈候選（v1.17.0 新增、v1.17.1 空結果修復、v1.17.2 曾跌破 TL-2SD）
+# ==================================================
+# 線型（使用者 2026-12-28 截圖 3706 神達）：日K五線譜（3.5 年）
+# 斜率為正、原本在趨勢線上方一帶，短時間急跌跌破 TL-2SD，
+# 之後反彈但仍在 TL-1SD 以下。與低基期篩選不同：低基期找
+# 長期低檔盤整的便宜股（區間位置/振幅），本區塊找上升趨勢股
+# 突然跌深（斜率為正 + 位階偏低 + 近120日大幅回檔），
+# 基本面把關（配息/利空排除）沿用官方 OpenAPI 快照。
+# 五線譜沿用既有定義：最近 882 個交易日（3.5 年，與主畫面回測
+# 年數 3.5 一致）收盤價迴歸趨勢線 TL ±1、±2 標準差；
+# 資料不足 882 日者用全部歷史（至少 500 日，約 2 年）計算，
+# 不足 500 日不列入（介面有註明，非隱藏條件）。
+OVERSOLD_WINDOW_DAYS = 882   # 3.5 年 × 252
+OVERSOLD_MIN_DAYS = 500      # 約 2 年，斜率/位階才有意義
+OVERSOLD_MIN_Z_DAYS = 120    # 「曾跌破 TL-2SD」回看天數
+
+
+def _oversold_min_z_120(close_values):
+    """近120日最低位階 z：每日 z 用當日自己的五線譜 TL/SD
+    （882 日迴歸視窗，與現行位階同一套定義）計算，取近 120 個
+    交易日（含當日）最小值。需 882+119=1,001 日歷史才有完整
+    120 個 z，不足回傳 None（介面註明：開關開啟時排除）。
+    盤中即時價已由呼叫端疊成今日 bar 後才進來，今日 z 用即時價
+    與含今日 bar 的 TL/SD 計算，與現行位階口徑一致。"""
+    c = np.asarray(close_values, dtype=float)
+    w = OVERSOLD_WINDOW_DAYS
+    k = OVERSOLD_MIN_Z_DAYS
+    n = len(c)
+    if n < w + k - 1:
+        return None
+    # 只算最後 k 個位置的滾動迴歸（累積和向量化，與逐日 polyfit 等價）
+    ends = np.arange(n - k, n)          # 每個 z 的當日 index
+    starts = ends - w + 1               # 迴歸視窗起點
+    cs = np.concatenate([[0.0], np.cumsum(c)])
+    cs2 = np.concatenate([[0.0], np.cumsum(c * c)])
+    idx = np.arange(n, dtype=float)
+    csi = np.concatenate([[0.0], np.cumsum(idx * c)])
+    x = np.arange(w, dtype=float)
+    mean_x = x.mean()
+    var_x = ((x - mean_x) ** 2).mean()
+    sum_c = cs[ends + 1] - cs[starts]
+    sum_c2 = cs2[ends + 1] - cs2[starts]
+    mean_c = sum_c / w
+    var_c = sum_c2 / w - mean_c ** 2
+    sum_xc = (csi[ends + 1] - csi[starts]) - starts * sum_c
+    slope = (sum_xc / w - mean_x * mean_c) / var_x
+    tl_last = mean_c + slope * (w - 1 - mean_x)
+    resid_var = np.maximum(var_c - slope ** 2 * var_x, 0.0)
+    sd = np.sqrt(resid_var)
+    if np.any(sd <= 0) or np.any(tl_last <= 0):
+        return None
+    z_series = (c[ends] - tl_last) / sd
+    return float(np.min(z_series))
+
+
+def analyze_oversold_ticker(df, intraday=False):
+    """
+    對單檔日 K 計算跌深反彈候選指標。
+    - 斜率年化% = 迴歸斜率（元/日）× 252 ÷ TL × 100
+    - 位階 z =（現價 - TL）÷ 標準差；z <= -1 即 TL-1SD 以下
+    - 近120日最低z = 近120日每日 z（當日自己的 TL/SD）最小值，
+      <= -2 表示近120日曾跌破 TL-2SD；歷史不足 1,001 日為 None
+    - 近120日最大回檔% = min（Low_t ÷ max(High_{t-119..t}) - 1），
+      t 在最近 120 個交易日內；跌深低點為該最小值當日 Low
+    - 距低點反彈% = 現價 ÷ 跌深低點 - 1
+    - 跌深分數（0–100，只當排序參考）：位階深度 30（z -0.5→0、
+      -2.5→30）+ 回檔幅度 25（15%→0、50%→25）+ 斜率強度 20
+      （年化 0%→0、20%→20）+ 反彈跡象 15（0%→0、20%→15 封頂）
+      + 量能/RSI 10（量比>=1.2 得 5、>=1.0 得 3；RSI 30–60 得 5、
+      <30 得 2、60–70 得 3、>70 得 0）
+    資料不足 500 日回傳 None。
+    """
+    if df is None or len(df) == 0:
+        return None
+    df = df.dropna(subset=["Close"]).sort_index()
+    df = df[df["Close"] > 0]
+    if len(df) < OVERSOLD_MIN_DAYS:
+        return None
+
+    close = df["Close"].astype(float)
+    price = float(close.iloc[-1])
+    volume = df["Volume"].astype(float)
+    avg_vol_20 = float(volume.tail(20).mean()) / 1000
+    avg_vol_60 = float(volume.tail(60).mean()) / 1000
+    vol_ratio = (avg_vol_20 / avg_vol_60) if avg_vol_60 > 0 else np.nan
+
+    # 五線譜（與主畫面/低基期/強勢同一迴歸定義，視窗 3.5 年）
+    window = df.tail(OVERSOLD_WINDOW_DAYS)
+    win_close = window["Close"].astype(float).values
+    x_axis = np.arange(len(win_close), dtype=float)
+    slope, intercept = np.polyfit(x_axis, win_close, 1)
+    tl_line = slope * x_axis + intercept
+    tl_last = float(tl_line[-1])
+    tl_std = float(np.std(win_close - tl_line))
+    if tl_last <= 0 or tl_std <= 0:
+        return None
+    slope_ann_pct = slope * 252 / tl_last * 100
+    z_score = (price - tl_last) / tl_std
+    tl_dev_pct = (price / tl_last - 1) * 100
+    if price > tl_last + 2 * tl_std:
+        level, level_rank = "🔴 天價", 5
+    elif price > tl_last + tl_std:
+        level, level_rank = "🟠 偏高", 4
+    elif price > tl_last:
+        level, level_rank = "⚪ 合理", 3
+    elif price > tl_last - tl_std:
+        level, level_rank = "⚪ 合理", 2
+    elif price > tl_last - 2 * tl_std:
+        level, level_rank = "🔵 偏低", 1
+    else:
+        level, level_rank = "🟢 特價", 0
+
+    # 近120日最大回檔與跌深低點（定義見 docstring）
+    high = df["High"].astype(float).fillna(close)
+    low = df["Low"].astype(float).fillna(close)
+    roll_max_high = high.rolling(120).max()
+    dd_series = (low / roll_max_high - 1).tail(120)
+    trough_date = dd_series.idxmin()
+    max_dd_pct = float(dd_series.min()) * 100
+    trough_low = float(low.loc[trough_date])
+    rebound_pct = (price / trough_low - 1) * 100 if trough_low > 0 else np.nan
+    high_120 = float(high.tail(120).max())
+    dist_high_120 = (price / high_120 - 1) * 100 if high_120 > 0 else np.nan
+    trough_days_ago = int((df.index[-1] - trough_date).days)
+
+    rsi14 = float(_calc_rsi(close, 14).iloc[-1])
+    ma20 = float(close.rolling(20).mean().iloc[-1])
+
+    def _clamp01(v):
+        return min(max(v, 0.0), 1.0)
+
+    score = (
+        30 * _clamp01((-z_score - 0.5) / 2.0)
+        + 25 * _clamp01((-max_dd_pct - 15) / 35)
+        + 20 * _clamp01(slope_ann_pct / 20)
+        + 15 * _clamp01((rebound_pct if not np.isnan(rebound_pct) else 0) / 20)
+    )
+    if not np.isnan(vol_ratio):
+        score += 5 if vol_ratio >= 1.2 else (3 if vol_ratio >= 1.0 else 0)
+    if 30 <= rsi14 <= 60:
+        score += 5
+    elif rsi14 < 30:
+        score += 2
+    elif rsi14 <= 70:
+        score += 3
+
+    signals = []
+    if slope_ann_pct > 0:
+        signals.append(f"斜率為正（年化 {slope_ann_pct:+.0f}%）")
+    if z_score <= -2:
+        signals.append("跌破TL-2SD（特價區）")
+    elif z_score <= -1:
+        signals.append("位階偏低（TL-1SD以下）")
+    if max_dd_pct <= -25:
+        signals.append(f"近120日回檔 {max_dd_pct:.0f}%")
+    if not np.isnan(rebound_pct) and rebound_pct >= 10:
+        signals.append(f"已自低點反彈 {rebound_pct:.0f}%")
+    elif not np.isnan(rebound_pct) and rebound_pct <= 5:
+        signals.append("仍在跌深低點附近")
+    if price > ma20:
+        signals.append("站上月線")
+    if rsi14 < 30:
+        signals.append(f"RSI {rsi14:.0f}（超賣）")
+    if not np.isnan(vol_ratio) and vol_ratio >= 1.2:
+        signals.append(f"量增 {vol_ratio:.1f} 倍")
+    if intraday:
+        signals.append("盤中即時價")
+
+    return {
+        "現價": round(price, 2),
+        "五線譜位階": level,
+        "位階序": level_rank,
+        "偏離TL%": round(tl_dev_pct, 1),
+        "位階z": round(float(z_score), 2),
+        "近120日最低z": (lambda v: round(v, 2) if v is not None else None)(
+            _oversold_min_z_120(close.values)),
+        "斜率年化%": round(float(slope_ann_pct), 1),
+        "TL": round(tl_last, 2),
+        "近120日最大回檔%": round(max_dd_pct, 1),
+        "距近120日高點%": (round(dist_high_120, 1)
+                            if not np.isnan(dist_high_120) else None),
+        "跌深低點": round(trough_low, 2),
+        "跌深低點日期": pd.Timestamp(trough_date).strftime("%Y-%m-%d"),
+        "低點距今(日)": trough_days_ago,
+        "距低點反彈%": (round(float(rebound_pct), 1)
+                         if not np.isnan(rebound_pct) else None),
+        "量比20/60": round(vol_ratio, 2) if not np.isnan(vol_ratio) else None,
+        "20日均量(張)": int(round(avg_vol_20)),
+        "跌深分數": int(round(min(score, 100))),
+        "觸發訊號": "、".join(signals) if signals else "—",
+        **_daily_trend_fields(df),
+        "資料日期": pd.Timestamp(df.index[-1]).strftime("%Y-%m-%d"),
+    }
+
+
+def oversold_metrics_from_histories(stock_list, histories,
+                                    intraday_quotes=None):
+    """跌深反彈版：用已下載歷史（+可選盤中即時 bar）計算指標。
+    與強勢突破/低基期 N=3 共用同一份歷史快取（3 年下載含緩衝
+    約 1,050 日，足夠 882 日五線譜視窗），不另抓一套。"""
+    rows = []
+    failed = 0
+    applied = 0
+    for stock in stock_list:
+        df = histories.get(stock["ticker"])
+        if df is None:
+            failed += 1
+            continue
+        intraday_applied = False
+        if intraday_quotes:
+            quote = intraday_quotes.get(str(stock["code"]))
+            overlaid = overlay_intraday_bar(df, quote) if quote else None
+            if overlaid is not None:
+                df = overlaid
+                applied += 1
+                intraday_applied = True
+        try:
+            metrics = analyze_oversold_ticker(df, intraday=intraday_applied)
+        except Exception:
+            metrics = None
+        if metrics is None:
+            failed += 1
+            continue
+        rows.append({
+            "代號": stock["code"], "名稱": stock["name"],
+            "市場": stock["market"],
+            "產業": industry_name(stock["industry"]),
+            "產業代碼": stock["industry"], "ticker": stock["ticker"],
+            "盤中即時價套用": intraday_applied,
+            **metrics,
+        })
+    stats = {"total": len(stock_list), "ok": len(rows), "failed": failed,
+             "intraday_applied": applied}
+    return pd.DataFrame(rows), stats
+
+
+def filter_oversold(metrics_df, min_slope_ann=0.0, max_z=-1.0,
+                    min_drawdown=25.0, rebound_min=0.0, rebound_max=100.0,
+                    min_avg_vol=500, exclude_financial=True,
+                    dividend_info=None, require_dividend=False,
+                    min_yield=0.0, risk_codes=None,
+                    exclude_risk=False, require_below_2sd=False):
+    """依門檻過濾跌深反彈候選，依跌深分數排序。
+    min_drawdown 為回檔幅度下限（正值，25 表示回檔至少 -25%）。
+    require_below_2sd=True 時要求近120日最低z <= -2（近120日曾
+    跌破 TL-2SD）；歷史不足算不出最低z 者，現位階z <= -2（現價
+    已在 TL-2SD 以下）視為曾跌破放行，現 z > -2 者排除
+    （介面有註明）。
+    dividend_info/risk_codes 為官方快照（呼叫端抓取、失敗傳 None
+    降級不擋）；殖利率欄由呼叫端先算好放入 metrics_df。
+    所有條件都對應介面可見控制，沒有隱藏排除。"""
+    if metrics_df is None or metrics_df.empty:
+        return metrics_df
+    out = metrics_df[
+        (metrics_df["斜率年化%"].fillna(-999) >= min_slope_ann)
+        & (metrics_df["位階z"].fillna(999) <= max_z)
+        & (metrics_df["近120日最大回檔%"].fillna(0) <= -abs(min_drawdown))
+        & (metrics_df["距低點反彈%"].fillna(-999) >= rebound_min)
+        & (metrics_df["距低點反彈%"].fillna(999) <= rebound_max)
+        & (metrics_df["20日均量(張)"] >= min_avg_vol)
+    ].copy()
+    if require_below_2sd:
+        # 舊版掃描資料可能沒有此欄，缺欄視同算不出最低z（排除，
+        # 介面提示重新掃描），不要 KeyError
+        _min_z = (out["近120日最低z"] if "近120日最低z" in out.columns
+                  else pd.Series(np.nan, index=out.index))
+        # 最低z缺失（歷史不足）但現位階z <= -2 者，現價已在
+        # TL-2SD 以下，視為曾跌破放行（如短歷史股）；缺失且現
+        # z > -2 者排除
+        out = out[(_min_z.fillna(999) <= -2)
+                  | (_min_z.isna() & (out["位階z"].fillna(999) <= -2))]
+    if exclude_financial:
+        out = out[out["產業代碼"].astype(str) != FINANCIAL_INDUSTRY_CODE]
+    if require_dividend and dividend_info is not None:
+        # 用 isin 而非 Series.map：out 為空時 map 會回傳空 DataFrame
+        # 而非布林 Series，導致後續欄位存取 KeyError（0 檔結果時觸發）
+        _div_codes = {str(c) for c, v in dividend_info.items()
+                      if v.get("has_dividend", False)}
+        out = out[out["代號"].astype(str).isin(_div_codes)]
+    if min_yield > 0 and "殖利率%" in out.columns:
+        out = out[out["殖利率%"].fillna(-999) >= min_yield]
+    if exclude_risk and risk_codes:
+        out = out[~out["代號"].astype(str).isin(set(risk_codes))]
+    return out.sort_values("跌深分數", ascending=False).reset_index(drop=True)
+
+
+# ---------- 股利 / 利空排除（官方 OpenAPI，失敗降級） ----------
+TWSE_DIVIDEND_URL = "https://openapi.twse.com.tw/v1/opendata/t187ap45_L"
+TPEX_DIVIDEND_URL = "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap39_O"
+TWSE_YIELD_URL = "https://openapi.twse.com.tw/v1/exchangeReport/BWIBBU_ALL"
+TPEX_YIELD_URL = "https://www.tpex.org.tw/openapi/v1/tpex_mainboard_peratio_analysis"
+TWSE_REVENUE_URL = "https://openapi.twse.com.tw/v1/opendata/t187ap05_L"
+TPEX_REVENUE_URL = "https://www.tpex.org.tw/openapi/v1/mopsfin_t187ap05_O"
+TWSE_PUNISH_URL = "https://openapi.twse.com.tw/v1/announcement/punish"
+TPEX_DISPOSAL_URL = "https://www.tpex.org.tw/openapi/v1/tpex_disposal_information"
+TWSE_ALTERED_URL = "https://openapi.twse.com.tw/v1/exchangeReport/TWT85U"
+TPEX_CMODE_URL = "https://www.tpex.org.tw/openapi/v1/tpex_cmode"
+
+REVENUE_DECLINE_LIMIT = -30.0  # 近一月營收年增 < -30% 視為重大利空
 
 def _to_float(v):
     try:
@@ -6373,5 +6679,369 @@ if "monthly_base_metrics" in st.session_state:
                 [
                     f"{row['代號']} {row['名稱']}（預兆評分 {row['預兆評分']}）"
                     for _, row in _mb_result.iterrows()
+                ],
+            )
+
+
+
+# ==================================================
+# 📉 跌深反彈候選（v1.17.2 同步）
+# 上升趨勢股突然跌深：日K五線譜（3.5 年）斜率為正、位階掉到
+# TL-1SD 以下、近120日大幅回檔、目前仍未漲回。
+# 與低基期盤整篩選不同：低基期找長期低檔盤整的便宜股，
+# 本區塊找趨勢向上但短線急跌的股票。與強勢突破/低基期 N=3
+# 共用歷史快取（3 年下載含緩衝），不寫每日快照。
+# ==================================================
+st.divider()
+st.markdown("## 📉 跌深反彈候選")
+st.caption(
+    "找五線譜斜率為正（上升趨勢）、卻突然跌深的股票：日K五線譜以 3.5 年計算，"
+    "位階 z =（現價 - TL）÷ 標準差，z ≤ -1 表示已跌到 TL-1SD 以下；"
+    "近120日最大回檔看跌深低點相對其前高點跌了多少，距低點反彈看已從坑底回來多少。"
+    "與低基期盤整篩選不同（那邊找長期低檔盤整的便宜股）。"
+    "上市未滿約 2 年（500 個交易日）資料不足者不列入；"
+    "開啟「近120日曾跌破 TL-2SD」時，歷史不足 1,001 個交易日（約 4 年）、"
+    "無法算完整近120日最低z且現價未在 TL-2SD 以下者不列入"
+    "（現位階z ≤ -2 者視為曾跌破、照常列入）。未還原股價計算，"
+    "與主畫面預設一致。調整門檻不用重新掃描。"
+)
+
+OS_PRESETS = {
+    "平衡": {
+        "desc": "斜率年化 ≥0%、位階 z ≤ -1.25（TL-1SD 以下再深一點）、近120日回檔 ≥30%、近120日曾跌破 TL-2SD、有配息、排除利空與金融股（回測預設）",
+        "min_slope": 0, "max_z": -1.25, "min_dd": 30,
+        "rebound_min": 0, "rebound_max": 100,
+        "min_avg_vol": 500, "min_yield": 0.0,
+        "exclude_fin": True, "dividend_only": True, "exclude_risk": True,
+        "below_2sd": True,
+    },
+    "跌深中（坑底）": {
+        "desc": "位階 z ≤ -2（TL-2SD 以下）、回檔 ≥30%、距低點反彈 ≤10%，還在坑底附近、尚未反彈",
+        "min_slope": 0, "max_z": -2.0, "min_dd": 30,
+        "rebound_min": 0, "rebound_max": 10,
+        "min_avg_vol": 500, "min_yield": 0.0,
+        "exclude_fin": True, "dividend_only": True, "exclude_risk": True,
+        "below_2sd": True,
+    },
+    "開始反彈": {
+        "desc": "位階 z ≤ -1.25、回檔 ≥30%、近120日曾跌破 TL-2SD、已自低點反彈 ≥10% 但仍在 TL-1SD 以下（如神達現況）",
+        "min_slope": 0, "max_z": -1.25, "min_dd": 30,
+        "rebound_min": 10, "rebound_max": 100,
+        "min_avg_vol": 500, "min_yield": 0.0,
+        "exclude_fin": True, "dividend_only": True, "exclude_risk": True,
+        "below_2sd": True,
+    },
+    "保守": {
+        "desc": "斜率年化 ≥10%、位階 z ≤ -1.25、回檔 ≥30%、近120日曾跌破 TL-2SD、反彈 5–50%、殖利率 ≥3%、均量 ≥1000 張",
+        "min_slope": 10, "max_z": -1.25, "min_dd": 30,
+        "rebound_min": 5, "rebound_max": 50,
+        "min_avg_vol": 1000, "min_yield": 3.0,
+        "exclude_fin": True, "dividend_only": True, "exclude_risk": True,
+        "below_2sd": True,
+    },
+}
+OS_WIDGET_KEYS = {
+    "min_slope": "os_min_slope", "max_z": "os_max_z", "min_dd": "os_min_dd",
+    "rebound_min": "os_rebound_min", "rebound_max": "os_rebound_max",
+    "min_avg_vol": "os_min_avg_vol", "min_yield": "os_min_yield",
+    "exclude_fin": "os_exclude_fin", "dividend_only": "os_dividend_only",
+    "exclude_risk": "os_exclude_risk", "below_2sd": "os_below_2sd",
+}
+
+
+def _apply_os_preset():
+    preset = OS_PRESETS.get(st.session_state.get("os_preset"))
+    if preset:  # 自訂：保留目前數值，自由細調
+        for field, key in OS_WIDGET_KEYS.items():
+            st.session_state[key] = preset[field]
+
+
+for _field, _key in OS_WIDGET_KEYS.items():
+    st.session_state.setdefault(_key, OS_PRESETS["平衡"][_field])
+
+os_preset = st.radio(
+    "篩選目的",
+    list(OS_PRESETS) + ["自訂"],
+    index=0,
+    horizontal=True,
+    key="os_preset",
+    on_change=_apply_os_preset,
+    help="選預設模式會自動套用建議門檻；選「自訂」可自由細調下方所有設定"
+         "（從目前數值開始）。切換門檻即時套用不用重新掃描",
+)
+os_is_custom = os_preset == "自訂"
+if os_is_custom:
+    st.caption("自訂模式：下方門檻可自由調整。")
+else:
+    st.caption(f"{os_preset}：{OS_PRESETS[os_preset]['desc']}。想微調請切換到「自訂」。")
+
+os_col1, os_col2, os_col3 = st.columns(3)
+with os_col1:
+    os_scope = st.radio(
+        "篩選範圍",
+        ["全市場（上市櫃普通股）", "僅追蹤清單"],
+        horizontal=False,
+        key="os_scope",
+        help="僅追蹤清單只含台股上市櫃標的（.TW/.TWO），指數/美股不列入",
+    )
+    os_min_slope = st.slider(
+        "五線譜斜率年化下限 %", -10, 30, step=1, key="os_min_slope",
+        disabled=not os_is_custom,
+        help="迴歸斜率×252÷TL；0 表示斜率為正（上升趨勢）才入選，"
+             "拉到 -10 可看斜率為負的跌深股")
+    os_max_z = st.slider(
+        "位階 z 上限（TL-1SD = -1）", -3.0, 0.0, step=0.25, key="os_max_z",
+        disabled=not os_is_custom,
+        help="z =（現價 - TL）÷ 標準差；-1 為 TL-1SD、-2 為 TL-2SD（特價區），越低跌越深")
+with os_col2:
+    os_min_dd = st.slider(
+        "近120日最大回檔下限 %", 10, 60, step=5, key="os_min_dd",
+        disabled=not os_is_custom,
+        help="跌深低點相對其前 120 日高點的最大跌幅；25 表示至少跌 25%")
+    os_rebound_min = st.slider(
+        "距低點反彈下限 %", 0, 50, step=5, key="os_rebound_min",
+        disabled=not os_is_custom,
+        help="0 = 還在坑底也算；10 = 已自跌深低點反彈至少 10%（開始反彈）")
+    os_rebound_max = st.slider(
+        "距低點反彈上限 %", 10, 100, step=5, key="os_rebound_max",
+        disabled=not os_is_custom,
+        help="反彈太多代表已漲回，配合位階 z 上限一起看是否仍在低位階")
+with os_col3:
+    os_min_avg_vol = st.slider(
+        "最低 20 日均量（張）", 0, 5000, step=50, key="os_min_avg_vol",
+        disabled=not os_is_custom)
+    os_min_yield = st.slider(
+        "最低殖利率 %（0 = 不限）", 0.0, 8.0, step=0.5, key="os_min_yield",
+        disabled=not os_is_custom,
+        help="官方最新股利/殖利率快照；抓取失敗時不套用並警告")
+    os_exclude_fin = st.toggle(
+        "排除金融股", key="os_exclude_fin", disabled=not os_is_custom)
+    os_dividend_only = st.toggle(
+        "只看有配息", key="os_dividend_only", disabled=not os_is_custom,
+        help="最新股利年度有現金或股票股利（證交所/櫃買 OpenAPI），建議開啟")
+    os_exclude_risk = st.toggle(
+        "排除處置/全額交割/營收大衰退", key="os_exclude_risk",
+        disabled=not os_is_custom,
+        help="排除處置中、變更交易（全額交割）、近一月營收年減逾 30% 的股票，建議開啟")
+    os_below_2sd = st.toggle(
+        "近120日曾跌破 TL-2SD", key="os_below_2sd",
+        disabled=not os_is_custom,
+        help="近120日最低z ≤ -2（每日 z 用當日自己的 TL/SD 計算）；"
+             "歷史不足 1,001 個交易日（約 4 年）、無法算完整最低z且"
+             "現價未在 TL-2SD 以下者，開啟時不列入"
+             "（現位階z ≤ -2 者視為曾跌破、照常列入）")
+    os_intraday = st.toggle(
+        "⚡ 盤中即時價掃描", value=True, key="os_intraday",
+        help="盤中（09:00–13:30）以即時市價（鉅亨 cnyes 為主、證交所 MIS 補漏）"
+             "作為今日價格重算位階/回檔/反彈；成交量為實際量，量比以累計量"
+             "估算全日量；非盤中自動退回收盤")
+
+if st.button("📉 開始跌深反彈掃描", type="primary", key="os_scan_btn"):
+    _os_universe_status = None
+    if os_scope.startswith("全市場"):
+        with st.spinner("取得上市櫃股票清單中…"):
+            _os_stock_list, _os_universe_status = _get_stock_list()
+        if not _os_stock_list:
+            st.error("無法取得股票清單（證交所/櫃買中心 OpenAPI 連線失敗），請稍後再試。")
+            _os_stock_list = []
+        elif not _os_universe_status["complete"]:
+            st.warning(f"⚠️ {_os_universe_status['message']}；"
+                       "清單來源暫時異常，結果不完整，請稍後重新掃描。")
+    else:
+        try:
+            _os_industry_by_ticker = {
+                s["ticker"]: s["industry"] for s in _get_stock_list()[0]
+            }
+        except Exception:
+            _os_industry_by_ticker = {}
+        _os_stock_list = [
+            {
+                "code": t.split(".")[0],
+                "name": n,
+                "ticker": t,
+                "market": "追蹤清單",
+                "industry": _os_industry_by_ticker.get(t, ""),
+            }
+            for t, n in st.session_state.watchlist_dict.items()
+            if t.endswith((".TW", ".TWO"))
+        ]
+        if not _os_stock_list:
+            st.warning("追蹤清單中沒有台股上市櫃股票（.TW/.TWO）。")
+
+    if _os_stock_list:
+        _os_tuples = tuple(
+            (s["code"], s["name"], s["ticker"], s["market"], s["industry"])
+            for s in _os_stock_list
+        )
+        _os_quotes, _os_intraday_info = _intraday_decision(
+            _os_tuples, os_intraday)
+        _os_bar = st.progress(
+            0, text=f"掃描中…共 {len(_os_tuples)} 檔（首次約需數分鐘）")
+        _os_dfs = []
+        _os_stats = {"total": len(_os_tuples), "ok": 0, "failed": 0,
+                     "intraday_applied": 0}
+        try:
+            for _start in range(0, len(_os_tuples), 200):
+                _chunk = _os_tuples[_start:_start + 200]
+                # 與強勢突破/低基期 N=3 共用歷史快取（years=3）
+                _histories = _cached_history_chunk(_chunk, 3, False)
+                _chunk_list = [
+                    {"code": c, "name": n, "ticker": tk, "market": m,
+                     "industry": i}
+                    for c, n, tk, m, i in _chunk
+                ]
+                _chunk_df, _chunk_stats = (
+                    oversold_metrics_from_histories(
+                        _chunk_list, _histories,
+                        intraday_quotes=_os_quotes))
+                if not _chunk_df.empty:
+                    _os_dfs.append(_chunk_df)
+                _os_stats["ok"] += _chunk_stats["ok"]
+                _os_stats["failed"] += _chunk_stats["failed"]
+                _os_stats["intraday_applied"] += _chunk_stats["intraday_applied"]
+                _done = min(_start + 200, len(_os_tuples))
+                _os_bar.progress(
+                    _done / len(_os_tuples),
+                    text=f"掃描中…{_done}/{len(_os_tuples)} 檔")
+            st.session_state.oversold_metrics = (
+                pd.concat(_os_dfs, ignore_index=True) if _os_dfs
+                else pd.DataFrame()
+            )
+            st.session_state.oversold_stats = _os_stats
+            st.session_state.oversold_scope = os_scope
+            st.session_state.oversold_universe_status = _os_universe_status
+            if (_os_intraday_info["applied"]
+                    and _os_stats["intraday_applied"] == 0):
+                _os_intraday_info = {
+                    **_os_intraday_info, "applied": False,
+                    "message": "盤中即時價未能套用，本次以收盤價掃描。"}
+            st.session_state.oversold_intraday = _os_intraday_info
+        except Exception as e:
+            st.error(f"跌深反彈掃描失敗：{e}")
+        _os_bar.empty()
+
+if "oversold_metrics" in st.session_state:
+    _os_metrics = st.session_state.oversold_metrics
+    _os_stats = st.session_state.get("oversold_stats", {})
+    if _os_metrics.empty:
+        st.warning("本次掃描沒有取得任何股票資料（可能被 Yahoo 限流），請稍後再試。")
+    else:
+        _os_date = _os_metrics["資料日期"].max()
+        st.caption(
+            f"{st.session_state.get('oversold_scope', '全市場')}掃描"
+            f"｜涵蓋 {_os_stats.get('total', 0)} 檔，"
+            f"成功 {_os_stats.get('ok', 0)} 檔，失敗/資料不足 "
+            f"{_os_stats.get('failed', 0)} 檔｜資料日期：{_os_date}"
+        )
+        _os_intraday_info = st.session_state.get("oversold_intraday") or {}
+        if _os_intraday_info.get("applied"):
+            st.caption(
+                f"⚡ 盤中即時價掃描｜報價時間 {_os_intraday_info.get('trade_date')} "
+                f"{_os_intraday_info.get('quote_time')}（{_os_intraday_info.get('source') or '即時價'}，"
+                f"套用 {_os_stats.get('intraday_applied', 0)} 檔）；"
+                "成交量為實際量，量比以累計量估算全日量，僅供參考。"
+            )
+        elif _os_intraday_info.get("message"):
+            st.caption(_os_intraday_info["message"])
+        _os_universe = st.session_state.get("oversold_universe_status") or {}
+        if _os_universe and not _os_universe.get("complete"):
+            st.warning(f"⚠️ {_os_universe.get('message', '清單不完整')}；"
+                       "結果不完整，請稍後重新掃描。")
+
+        # 股利/殖利率（官方快照，抓取失敗降級不擋篩選）
+        _os_div_info, _os_div_ok = _cached_dividend_info()
+        _os_work = _os_metrics.copy()
+        if "近120日最低z" not in _os_work.columns:
+            # 舊版掃描留下的資料沒有此欄：補空欄避免報錯，
+            # 開啟曾跌破開關時會全數排除，需重新掃描才有值
+            _os_work["近120日最低z"] = None
+            st.caption("本次結果為舊版掃描資料（無近120日最低z），"
+                       "開啟「近120日曾跌破 TL-2SD」前請先重新掃描。")
+        if _os_div_ok:
+            def _os_yield_of(r):
+                d = _os_div_info.get(str(r["代號"]), {})
+                if d.get("yield_pct") is not None:
+                    return round(d["yield_pct"], 2)
+                return (round(d.get("cash", 0.0) / r["現價"] * 100, 2)
+                        if r["現價"] else None)
+            _os_work["殖利率%"] = _os_work.apply(_os_yield_of, axis=1)
+        else:
+            _os_work["殖利率%"] = None
+            if os_dividend_only or os_min_yield > 0:
+                st.warning("股利資料抓取失敗（證交所/櫃買 OpenAPI），"
+                           "本次未套用「只看有配息」與殖利率門檻。")
+        # 利空排除（全部來源失敗時降級）
+        _os_risk, _os_risk_ok = set(), 0
+        if os_exclude_risk:
+            _os_risk, _os_risk_ok = _cached_risk_exclusions()
+            if not _os_risk_ok:
+                st.warning("利空清單抓取失敗（證交所/櫃買 OpenAPI），"
+                           "本次未套用利空排除。")
+        _os_result = filter_oversold(
+            _os_work,
+            min_slope_ann=float(os_min_slope),
+            max_z=float(os_max_z),
+            min_drawdown=float(os_min_dd),
+            rebound_min=float(os_rebound_min),
+            rebound_max=float(os_rebound_max),
+            min_avg_vol=int(os_min_avg_vol),
+            exclude_financial=bool(os_exclude_fin),
+            dividend_info=_os_div_info if _os_div_ok else None,
+            require_dividend=bool(os_dividend_only),
+            min_yield=float(os_min_yield) if _os_div_ok else 0.0,
+            risk_codes=_os_risk if _os_risk_ok else None,
+            exclude_risk=bool(os_exclude_risk),
+            require_below_2sd=bool(os_below_2sd),
+        )
+        st.markdown(f"### 跌深反彈候選結果：{len(_os_result)} 檔")
+        if _os_result.empty:
+            st.info(
+                "沒有符合條件的股票。可放寬斜率下限（拉到 -10 看斜率為負者）、"
+                "位階 z 上限、回檔下限或反彈區間，或關閉只看有配息/利空排除/"
+                "近120日曾跌破 TL-2SD 再看（不用重新掃描）；上市未滿約 2 年者"
+                "資料不足、不在掃描結果內，歷史不足約 4 年且現價未在 TL-2SD "
+                "以下者開啟曾跌破開關時不列入。"
+            )
+        else:
+            _os_cols = [
+                "代號", "名稱", "產業", "現價", "五線譜位階", "偏離TL%",
+                "位階z", "近120日最低z", "斜率年化%", "近120日最大回檔%",
+                "距近120日高點%", "跌深低點日期", "距低點反彈%", "殖利率%",
+                "跌深分數", "觸發訊號",
+            ]
+            st.dataframe(
+                _os_result[_os_cols],
+                width="stretch",
+                hide_index=True,
+                column_config={
+                    "跌深分數": st.column_config.ProgressColumn(
+                        "跌深分數", min_value=0, max_value=100, format="%d"),
+                    "偏離TL%": st.column_config.NumberColumn(format="%+.1f%%"),
+                    "位階z": st.column_config.NumberColumn(format="%.2f"),
+                    "近120日最低z": st.column_config.NumberColumn(format="%.2f"),
+                    "斜率年化%": st.column_config.NumberColumn(format="%+.1f%%"),
+                    "近120日最大回檔%": st.column_config.NumberColumn(
+                        format="%.1f%%"),
+                    "距近120日高點%": st.column_config.NumberColumn(
+                        format="%.1f%%"),
+                    "距低點反彈%": st.column_config.NumberColumn(
+                        format="%+.1f%%"),
+                    "殖利率%": st.column_config.NumberColumn(format="%.2f%%"),
+                },
+            )
+            st.download_button(
+                "⬇️ 下載跌深反彈候選結果 CSV",
+                data=_os_result[_os_cols + ["ticker", "資料日期"]]
+                .to_csv(index=False).encode("utf-8-sig"),
+                file_name=f"oversold_candidates_{_os_date}.csv",
+                mime="text/csv",
+                key="os_csv_btn",
+            )
+            _render_pick_buttons(
+                _os_result.reset_index(drop=True),
+                "oversold",
+                [
+                    f"{row['代號']} {row['名稱']}（跌深分數 {row['跌深分數']}）"
+                    for _, row in _os_result.iterrows()
                 ],
             )
