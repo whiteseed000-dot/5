@@ -1,4 +1,4 @@
-# app3.py（更新版，同步至網站 v1.17.2，不含 v1.9 影子追蹤）
+# app3.py（更新版，同步至網站 v1.18.0，不含 v1.9 影子追蹤）
 # 以你原本的 app3.py 為基礎，新增：
 # 1. 「低基期盤整篩選」：全市場/追蹤清單、盤整年數 N 可調、準備起漲分數
 # 2. 篩選目的選單：保守找低基期 / 平衡（位置40、均量1000、位階TL以下）/
@@ -38,6 +38,10 @@
 #     不寫每日快照。v1.17.1 跌深中改 TL-2SD 以下（z≤-2）＋空結果修復；
 #     v1.17.2「近120日曾跌破 TL-2SD」開關（preset 鎖定開啟、自訂可關、
 #     結果表「近120日最低z」欄、歷史不足但現 z≤-2 放行）＋月K/跌深反彈分隔線
+# 24. v1.18.0 🔺 K線強訊號：全市場/僅追蹤清單掃主畫面三角形
+#     強訊號（分數 5–7），日/週/月週期（預設週）、方向/最低分數/
+#     新鮮度/均量/排除金融股/只看已確認（預設關）/盤中即時價開關，
+#     形成中/已確認標示，不寫每日快照
 # 註：v1.15.1 為網站版 screener 模組快取修復，app3 單檔無此問題、無需同步。
 # 註：v1.9 影子追蹤（保守版/量增封頂版對照分數）未同步，僅網站測試；
 #     快照表頭維持 14 欄相容網站版，app3 新快照影子欄留空、舊值透傳保留。
@@ -2503,6 +2507,327 @@ def filter_oversold(metrics_df, min_slope_ann=0.0, max_z=-1.0,
     if exclude_risk and risk_codes:
         out = out[~out["代號"].astype(str).isin(set(risk_codes))]
     return out.sort_values("跌深分數", ascending=False).reset_index(drop=True)
+
+
+# ==================================================
+# 🔺 K線強訊號（v1.18.0 同步）
+# 沿用主畫面三角形訊號定義（與主畫面 get_stock_data 同一套公式，
+# 不自創）：買進三觸發（剛站上快線紅K／MACD金叉／KD低檔金叉
+# KK前根<20）、賣出鏡像；分數 0-7（均線排列3＋快線斜率連2根1
+# ＋MACD交叉1＋KD交叉1＋長紅/長黑K 1），弱0-2/中3-4/強5-7。
+# MA 日10/20/60、週13/26/52、月6/12/24；週W-FRI、月ME
+# （label/closed=right，與主畫面 resample 一致）。
+# 回測（2026-12-31，排除金融股、測試段>2021）：月強買判斷力
+# 最佳、週強買偏慢、週強賣為賣出側唯一有用、日強買短線反向，
+# 定位為訊號觀察清單。週/月未收完的最新一根標「形成中」，
+# 回測用的是已確認K棒，形成中訊號未經驗證。不寫快照。
+# ==================================================
+SIGNAL_MA_PARAMS = {"日": (10, 20, 60), "週": (13, 26, 52),
+                    "月": (6, 12, 24)}
+SIGNAL_MAX_BARS_AGO = 9  # 掃描保留最近10根內的強訊號，新鮮度再過濾
+
+
+def compute_kline_signals(df_daily, time_frame):
+    """日K -> 指定週期K棒 + 三角形訊號/分數/觸發原因。
+
+    公式與 app.py get_stock_data 逐項一致（MA、KK/KD ewm com=2、
+    MACD 12/26/9、買賣觸發與 0-7 分評分），同代號同週期同歷史
+    長度時與主畫面訊號一致。回傳 DataFrame（index 為K棒標籤日：
+    日=交易日、週=週五、月=月底），欄位含 buy_signal/sell_signal/
+    buy_score/sell_score/buy_triggers/sell_triggers。
+    """
+    if df_daily is None or len(df_daily) == 0:
+        return None
+    df = df_daily.dropna(subset=["Close"]).sort_index()
+    df = df[df["Close"] > 0]
+    if len(df) < 80:
+        return None
+    cols = [c for c in ("Open", "High", "Low", "Close", "Volume")
+            if c in df.columns]
+    df = df[cols].astype(float)
+    if time_frame == "週":
+        df = df.resample("W-FRI", label="right", closed="right").agg({
+            "Open": "first", "High": "max", "Low": "min",
+            "Close": "last", "Volume": "sum"}).dropna()
+    elif time_frame == "月":
+        df = df.resample("ME", label="right", closed="right").agg({
+            "Open": "first", "High": "max", "Low": "min",
+            "Close": "last", "Volume": "sum"}).dropna()
+    if len(df) < 30:
+        return None
+    fast_ma, slow_ma, trend_ma = SIGNAL_MA_PARAMS[time_frame]
+    for p in {fast_ma, slow_ma, trend_ma}:
+        df[f"MA{p}"] = df["Close"].rolling(window=p).mean()
+        df[f"MA{p}_slope"] = df[f"MA{p}"].diff()
+    klow_9 = df["Low"].rolling(9).min()
+    khigh_9 = df["High"].rolling(9).max()
+    krsv = 100 * (df["Close"] - klow_9) / (khigh_9 - klow_9)
+    df["KK"] = krsv.ewm(com=2).mean()
+    df["KD"] = df["KK"].ewm(com=2).mean()
+    exp1 = df["Close"].ewm(span=12, adjust=False).mean()
+    exp2 = df["Close"].ewm(span=26, adjust=False).mean()
+    df["M-MACD"] = exp1 - exp2
+    df["M-Signal"] = df["M-MACD"].ewm(span=9, adjust=False).mean()
+
+    buy_fast = (
+        (df["Close"] > df[f"MA{trend_ma}"])
+        & (df["Close"] > df[f"MA{fast_ma}"])
+        & (df["Close"].shift(1) <= df[f"MA{fast_ma}"].shift(1))
+        & (df["Close"] > df[f"MA{slow_ma}"])
+        & (df[f"MA{fast_ma}_slope"] > 0)
+        & (df[f"MA{fast_ma}_slope"].shift(1) > 0)
+        & (df[f"MA{slow_ma}_slope"] > 0)
+        & (df["Close"] > df["Open"])
+        & (df["Close"].shift(1) < df["Open"].shift(1)))
+    buy_macd = ((df["M-MACD"] > df["M-Signal"])
+                & (df["M-MACD"].shift(1) <= df["M-Signal"].shift(1)))
+    buy_kd = ((df["KK"] > df["KD"])
+              & (df["KK"].shift(1) <= df["KD"].shift(1))
+              & (df["KK"].shift(1) < 20))
+    sell_fast = (
+        (df["Close"] < df[f"MA{trend_ma}"])
+        & (df["Close"] < df[f"MA{fast_ma}"])
+        & (df["Close"].shift(1) >= df[f"MA{fast_ma}"].shift(1))
+        & (df["Close"] < df[f"MA{slow_ma}"])
+        & (df[f"MA{fast_ma}_slope"] < 0)
+        & (df[f"MA{fast_ma}_slope"].shift(1) < 0)
+        & (df[f"MA{slow_ma}_slope"] < 0)
+        & (df["Close"] < df["Open"])
+        & (df["Close"].shift(1) > df["Open"].shift(1)))
+    sell_macd = ((df["M-MACD"] < df["M-Signal"])
+                 & (df["M-MACD"].shift(1) >= df["M-Signal"].shift(1)))
+    sell_kd = ((df["KK"] < df["KD"])
+               & (df["KK"].shift(1) >= df["KD"].shift(1))
+               & (df["KK"].shift(1) > 60))
+    df["buy_signal"] = buy_fast | buy_macd | buy_kd
+    df["sell_signal"] = sell_fast | sell_macd | sell_kd
+
+    def _reasons(parts, labels):
+        # 只算最近 SIGNAL_MAX_BARS_AGO+1 根的觸發原因（掃描只用
+        # 最近10根），其餘留空，避免全市場逐根 Python 迴圈拖慢
+        out = [""] * len(df)
+        tail = SIGNAL_MAX_BARS_AGO + 1
+        for i, flags in enumerate(zip(
+                *[p.fillna(False).values[-tail:] for p in parts])):
+            out[len(df) - tail + i] = "、".join(
+                label for flag, label in zip(flags, labels) if flag)
+        return out
+
+    df["buy_triggers"] = _reasons(
+        (buy_fast, buy_macd, buy_kd),
+        ("剛站上快線紅K", "MACD金叉", "KD低檔金叉"))
+    df["sell_triggers"] = _reasons(
+        (sell_fast, sell_macd, sell_kd),
+        ("剛跌破快線黑K", "MACD死叉", "KD高檔死叉"))
+
+    df["buy_score"] = 0
+    df.loc[(df["Close"] > df[f"MA{trend_ma}"])
+           & (df[f"MA{fast_ma}"] > df[f"MA{slow_ma}"])
+           & (df[f"MA{slow_ma}"] > df[f"MA{trend_ma}"]), "buy_score"] += 3
+    df.loc[(df[f"MA{fast_ma}_slope"] > 0)
+           & (df[f"MA{fast_ma}_slope"].shift(1) > 0), "buy_score"] += 1
+    df.loc[buy_macd, "buy_score"] += 1
+    df.loc[(df["KK"] > df["KD"])
+           & (df["KK"].shift(1) <= df["KD"].shift(1)), "buy_score"] += 1
+    df.loc[(df["Close"] > df["Open"])
+           & ((df["Close"] - df["Open"])
+              > 0.5 * (df["High"] - df["Low"])), "buy_score"] += 1
+
+    df["sell_score"] = 0
+    df.loc[(df["Close"] < df[f"MA{trend_ma}"])
+           & (df[f"MA{fast_ma}"] < df[f"MA{slow_ma}"])
+           & (df[f"MA{slow_ma}"] < df[f"MA{trend_ma}"]), "sell_score"] += 3
+    df.loc[(df[f"MA{fast_ma}_slope"] < 0)
+           & (df[f"MA{fast_ma}_slope"].shift(1) < 0), "sell_score"] += 1
+    df.loc[sell_macd, "sell_score"] += 1
+    df.loc[(df["KK"] < df["KD"])
+           & (df["KK"].shift(1) >= df["KD"].shift(1)), "sell_score"] += 1
+    df.loc[(df["Close"] < df["Open"])
+           & ((df["Open"] - df["Close"])
+              > 0.5 * (df["High"] - df["Low"])), "sell_score"] += 1
+    return df
+
+
+def _signal_bar_status(time_frame, bar_label, data_date, intraday):
+    """最新一根K棒是形成中還是已確認。
+
+    日K：盤中即時價疊加的今日bar為形成中，收盤掃描為已確認。
+    週/月K：資料日期未到K棒標籤日（週五/月底）代表週期未收完
+    （含週五休市、資料停在週四的情形，與研究名單口徑一致）；
+    盤中疊加今日bar時同理。較舊的K棒一律已確認（呼叫端處理）。
+    """
+    if time_frame == "日":
+        return "形成中（未收完，可能消失）" if intraday else "已確認"
+    if pd.Timestamp(data_date).normalize() < pd.Timestamp(bar_label).normalize():
+        return "形成中（未收完，可能消失）"
+    return "已確認"
+
+
+def analyze_signal_ticker(df, time_frame, intraday=False,
+                          max_bars_ago=SIGNAL_MAX_BARS_AGO):
+    """單檔強訊號列（最近 max_bars_ago+1 根內的強買/強賣，分數>=5）。
+
+    回傳 (rows, data_date)：rows 為 dict list（可能 0 列），
+    data_date 為日K最後一根日期字串（資料不足回 (None, None)）。
+    判讀卡共用欄位（MA20/60/240、RSI14、MACD柱、前60日高點等）
+    以日K計算，與強勢/月K metrics 同定義。
+    """
+    if df is None or len(df) == 0:
+        return None, None
+    daily = df.dropna(subset=["Close"]).sort_index()
+    daily = daily[daily["Close"] > 0]
+    if len(daily) < 80:
+        return None, None
+    # 只需約 6 年（月K約 72 根暖機）；更長歷史修剪加速全市場計算，
+    # MACD/KD ewm 暖機差異可忽略
+    daily = daily.tail(1750)
+    data_date = pd.Timestamp(daily.index[-1]).strftime("%Y-%m-%d")
+    bars = compute_kline_signals(daily, time_frame)
+    if bars is None or len(bars) == 0:
+        return None, None
+    close = daily["Close"].astype(float)
+    price = float(close.iloc[-1])
+    avg_vol_20 = (float(daily["Volume"].astype(float).tail(20).mean()) / 1000
+                  if "Volume" in daily.columns else 0.0)
+    # 五線譜位階（日K 882 日視窗，與跌深反彈同一套；歷史不足不給）
+    dev_tl, level = None, "—"
+    win = close.tail(882).values
+    if len(win) >= 500:
+        x_axis = np.arange(len(win), dtype=float)
+        slope, intercept = np.polyfit(x_axis, win, 1)
+        tl_line = slope * x_axis + intercept
+        tl_last, tl_std = float(tl_line[-1]), float(np.std(win - tl_line))
+        if tl_last > 0:
+            dev_tl = round((price - tl_last) / tl_last * 100, 1)
+            if price > tl_last + 2 * tl_std:
+                level = "🔴 天價"
+            elif price > tl_last + tl_std:
+                level = "🟠 偏高"
+            elif price > tl_last - tl_std:
+                level = "⚪ 合理"
+            elif price > tl_last - 2 * tl_std:
+                level = "🔵 偏低"
+            else:
+                level = "🟢 特價"
+    base = {
+        "現價": round(price, 2),
+        "20日均量(張)": int(round(avg_vol_20)),
+        "五線譜位階": level,
+        "偏離TL%": dev_tl,
+        "資料日期": data_date,
+        **_daily_trend_fields(daily),
+    }
+    rows = []
+    n_bars = len(bars)
+    for bars_ago in range(0, min(max_bars_ago, n_bars - 1) + 1):
+        bar = bars.iloc[n_bars - 1 - bars_ago]
+        bar_label = bars.index[n_bars - 1 - bars_ago]
+        status = (_signal_bar_status(time_frame, bar_label, data_date,
+                                     intraday)
+                  if bars_ago == 0 else "已確認")
+        for direction, sig_col, score_col, trig_col in (
+                ("強買進", "buy_signal", "buy_score", "buy_triggers"),
+                ("強賣出", "sell_signal", "sell_score", "sell_triggers")):
+            if bool(bar[sig_col]) and int(bar[score_col]) >= 5:
+                rows.append({
+                    **base,
+                    "週期": time_frame,
+                    "方向": direction,
+                    "分數": int(bar[score_col]),
+                    "觸發原因": str(bar[trig_col]),
+                    "觸發訊號": f"{time_frame}K{direction}"
+                                f"（{bar[trig_col]}）",
+                    "幾根前": bars_ago,
+                    "訊號日期": pd.Timestamp(bar_label).strftime("%Y-%m-%d"),
+                    "狀態": status,
+                })
+    return rows, data_date
+
+
+def signal_metrics_from_histories(stock_list, histories, time_frame,
+                                  intraday_quotes=None):
+    """K線強訊號版：用已下載歷史（+可選盤中即時 bar）計算強訊號列。
+
+    資料新鮮度：以全體成功檔的資料日期眾數為基準日，落後基準日
+    的檔（Yahoo 單檔未更新）不列入結果、計入 stats["lagging"]，
+    名單為下限、介面註明（12/30 大成誤報教訓：不把落後資料當
+    今日訊號）。領先基準日者（少數已更新）照常列入。
+    回傳 (訊號列 DataFrame, stats)。
+    """
+    per_stock = []
+    failed = 0
+    applied = 0
+    ok = 0
+    for stock in stock_list:
+        df = histories.get(stock["ticker"])
+        if df is None:
+            failed += 1
+            continue
+        intraday_applied = False
+        if intraday_quotes:
+            quote = intraday_quotes.get(str(stock["code"]))
+            overlaid = overlay_intraday_bar(df, quote) if quote else None
+            if overlaid is not None:
+                df = overlaid
+                applied += 1
+                intraday_applied = True
+        try:
+            rows, data_date = analyze_signal_ticker(
+                df, time_frame, intraday=intraday_applied)
+        except Exception:
+            rows, data_date = None, None
+        if rows is None:
+            failed += 1
+            continue
+        ok += 1
+        per_stock.append((stock, rows, data_date, intraday_applied))
+    stats = {"total": len(stock_list), "ok": ok, "failed": failed,
+             "intraday_applied": applied, "lagging": 0,
+             "data_date": None}
+    if not per_stock:
+        return pd.DataFrame(), stats
+    dates = pd.Series([d for _, _, d, _ in per_stock])
+    reference = dates.mode().max()  # 眾數，平手取最新
+    stats["data_date"] = reference
+    out_rows = []
+    for stock, rows, data_date, intraday_applied in per_stock:
+        if data_date < reference:
+            stats["lagging"] += 1
+            continue
+        for row in rows:
+            out_rows.append({
+                "代號": stock["code"], "名稱": stock["name"],
+                "市場": stock["market"],
+                "產業": industry_name(stock["industry"]),
+                "產業代碼": stock["industry"], "ticker": stock["ticker"],
+                "盤中即時價套用": intraday_applied,
+                **row,
+            })
+    return pd.DataFrame(out_rows), stats
+
+
+def filter_strong_signals(metrics_df, direction="強買進", min_score=5,
+                          max_bars=1, exclude_financial=True,
+                          min_avg_vol=500, only_confirmed=False):
+    """依開關過濾強訊號列：方向/最低分數/新鮮度（最近 max_bars 根，
+    含最新一根）/排除金融股/20日均量下限/只看已確認。
+    依分數高、幾根前小、均量大排序。空結果回傳空 DataFrame 不報錯。
+    所有條件都對應介面可見控制，沒有隱藏排除。"""
+    if metrics_df is None or metrics_df.empty:
+        return pd.DataFrame(columns=list(metrics_df.columns)
+                            if metrics_df is not None else [])
+    out = metrics_df[metrics_df["分數"] >= int(min_score)]
+    if direction in ("強買進", "強賣出"):
+        out = out[out["方向"] == direction]
+    out = out[out["幾根前"] < int(max_bars)]
+    if exclude_financial:
+        out = out[out["產業代碼"].astype(str) != FINANCIAL_INDUSTRY_CODE]
+    out = out[out["20日均量(張)"] >= int(min_avg_vol)]
+    if only_confirmed:
+        out = out[out["狀態"] == "已確認"]
+    return out.sort_values(
+        ["分數", "幾根前", "20日均量(張)"],
+        ascending=[False, True, False]).reset_index(drop=True)
 
 
 # ---------- 股利 / 利空排除（官方 OpenAPI，失敗降級） ----------
@@ -7043,5 +7368,249 @@ if "oversold_metrics" in st.session_state:
                 [
                     f"{row['代號']} {row['名稱']}（跌深分數 {row['跌深分數']}）"
                     for _, row in _os_result.iterrows()
+                ],
+            )
+
+
+# ==================================================
+# 🔺 K線強訊號（v1.18.0 同步）
+# 全市場掃主畫面三角形強訊號（分數 5-7），日/週/月三週期。
+# 訊號定義沿用主畫面（買進三觸發/賣出鏡像、0-7分），以 6 年
+# 歷史計算（月K MA24+MACD/KD 暖機；主畫面回測年數不同時訊號
+# 可能略有差異）。週/月未收完標「形成中」，只看已確認可開關
+# （預設關）。不寫每日快照。
+# ==================================================
+st.divider()
+st.markdown("## 🔺 K線強訊號")
+st.caption(
+    "掃全市場主畫面K線三角形強訊號（分數 5–7，滿分 7）：買進觸發為剛站上"
+    "快線紅K／MACD金叉／KD低檔金叉，賣出為鏡像；MA 日10/20/60、"
+    "週13/26/52、月6/12/24。以 6 年歷史計算（月K暖機需要；主畫面回測"
+    "年數不同時訊號可能略有差異）。週/月K未收完的最新一根標「形成中"
+    "（未收完，可能消失）」，已收完標「已確認」；切換方向/分數/新鮮度/"
+    "開關即時套用不用重新掃描，切換週期或範圍需重新掃描。"
+)
+
+ks_col1, ks_col2, ks_col3 = st.columns(3)
+with ks_col1:
+    ks_time_frame = st.radio(
+        "週期", ["日", "週", "月"], index=1, horizontal=True,
+        key="ks_time_frame",
+        help="訊號所屬K線週期；預設週（回測週/月強訊號判斷力較佳，"
+             "日K強買進短線反向、只適合看名單）")
+    ks_direction = st.radio(
+        "方向", ["強買進", "強賣出", "兩者"], index=0, horizontal=True,
+        key="ks_direction")
+    ks_scope = st.radio(
+        "篩選範圍",
+        ["全市場（上市櫃普通股）", "僅追蹤清單"],
+        horizontal=False,
+        key="ks_scope",
+        help="僅追蹤清單只含台股上市櫃標的（.TW/.TWO），指數/美股不列入",
+    )
+with ks_col2:
+    ks_min_score = st.radio(
+        "最低分數", [5, 6, 7], index=0, horizontal=True,
+        key="ks_min_score",
+        help="強訊號為 5–7 分（均線排列3＋快線斜率1＋MACD交叉1＋"
+             "KD交叉1＋長紅/長黑K 1）")
+    ks_freshness = st.selectbox(
+        "新鮮度",
+        ["最新一根", "最近3根", "最近5根", "最近10根"],
+        index=0, key="ks_freshness",
+        help="訊號出現在最近幾根K棒內（含最新一根）；結果表「幾根前」"
+             "0 = 最新一根")
+    ks_max_bars = {"最新一根": 1, "最近3根": 3, "最近5根": 5,
+                   "最近10根": 10}[ks_freshness]
+with ks_col3:
+    ks_min_avg_vol = st.toggle(
+        "20日均量 ≥500張", value=True, key="ks_min_avg_vol")
+    ks_exclude_fin = st.toggle(
+        "排除金融股", value=True, key="ks_exclude_fin")
+    ks_only_confirmed = st.toggle(
+        "只看已確認", value=False, key="ks_only_confirmed",
+        help="關閉（預設）：形成中的週/月K訊號也顯示並標示；"
+             "開啟：只顯示已收完K棒的訊號")
+    ks_intraday = st.toggle(
+        "⚡ 盤中即時價掃描", value=True, key="ks_intraday",
+        help="盤中（09:00–13:30）以即時市價（鉅亨 cnyes 為主、證交所 MIS 補漏）"
+             "作為今日價格重算訊號，日/週/月形成中訊號會盤中跳動；"
+             "非盤中自動退回收盤")
+
+if st.button("🔺 開始K線強訊號掃描", type="primary", key="ks_scan_btn"):
+    _ks_universe_status = None
+    if ks_scope.startswith("全市場"):
+        with st.spinner("取得上市櫃股票清單中…"):
+            _ks_stock_list, _ks_universe_status = _get_stock_list()
+        if not _ks_stock_list:
+            st.error("無法取得股票清單（證交所/櫃買中心 OpenAPI 連線失敗），請稍後再試。")
+            _ks_stock_list = []
+        elif not _ks_universe_status["complete"]:
+            st.warning(f"⚠️ {_ks_universe_status['message']}；"
+                       "清單來源暫時異常，結果不完整，請稍後重新掃描。")
+    else:
+        try:
+            _ks_industry_by_ticker = {
+                s["ticker"]: s["industry"] for s in _get_stock_list()[0]
+            }
+        except Exception:
+            _ks_industry_by_ticker = {}
+        _ks_stock_list = [
+            {
+                "code": t.split(".")[0],
+                "name": n,
+                "ticker": t,
+                "market": "追蹤清單",
+                "industry": _ks_industry_by_ticker.get(t, ""),
+            }
+            for t, n in st.session_state.watchlist_dict.items()
+            if t.endswith((".TW", ".TWO"))
+        ]
+        if not _ks_stock_list:
+            st.warning("追蹤清單中沒有台股上市櫃股票（.TW/.TWO）。")
+
+    if _ks_stock_list:
+        _ks_tuples = tuple(
+            (s["code"], s["name"], s["ticker"], s["market"], s["industry"])
+            for s in _ks_stock_list
+        )
+        _ks_quotes, _ks_intraday_info = _intraday_decision(
+            _ks_tuples, ks_intraday)
+        _ks_bar = st.progress(
+            0, text=f"掃描中…共 {len(_ks_tuples)} 檔（首次約需數分鐘）")
+        _ks_dfs = []
+        _ks_stats = {"total": len(_ks_tuples), "ok": 0, "failed": 0,
+                     "intraday_applied": 0, "lagging": 0,
+                     "data_date": None}
+        try:
+            for _start in range(0, len(_ks_tuples), 200):
+                _chunk = _ks_tuples[_start:_start + 200]
+                # 6 年歷史（月K暖機），與其他篩選的 3 年快取分開
+                _histories = _cached_history_chunk(_chunk, 6, False)
+                _chunk_list = [
+                    {"code": c, "name": n, "ticker": tk, "market": m,
+                     "industry": i}
+                    for c, n, tk, m, i in _chunk
+                ]
+                _chunk_df, _chunk_stats = (
+                    signal_metrics_from_histories(
+                        _chunk_list, _histories, ks_time_frame,
+                        intraday_quotes=_ks_quotes))
+                if not _chunk_df.empty:
+                    _ks_dfs.append(_chunk_df)
+                _ks_stats["ok"] += _chunk_stats["ok"]
+                _ks_stats["failed"] += _chunk_stats["failed"]
+                _ks_stats["intraday_applied"] += _chunk_stats["intraday_applied"]
+                _ks_stats["lagging"] += _chunk_stats["lagging"]
+                if _chunk_stats.get("data_date"):
+                    _ks_stats["data_date"] = max(
+                        _ks_stats["data_date"] or "",
+                        _chunk_stats["data_date"])
+                _done = min(_start + 200, len(_ks_tuples))
+                _ks_bar.progress(
+                    _done / len(_ks_tuples),
+                    text=f"掃描中…{_done}/{len(_ks_tuples)} 檔")
+            st.session_state.signal_metrics = (
+                pd.concat(_ks_dfs, ignore_index=True) if _ks_dfs
+                else pd.DataFrame()
+            )
+            st.session_state.signal_stats = _ks_stats
+            st.session_state.signal_scope = ks_scope
+            st.session_state.signal_time_frame = ks_time_frame
+            st.session_state.signal_universe_status = _ks_universe_status
+            if (_ks_intraday_info["applied"]
+                    and _ks_stats["intraday_applied"] == 0):
+                _ks_intraday_info = {
+                    **_ks_intraday_info, "applied": False,
+                    "message": "盤中即時價未能套用，本次以收盤價掃描。"}
+            st.session_state.signal_intraday = _ks_intraday_info
+        except Exception as e:
+            st.error(f"K線強訊號掃描失敗：{e}")
+        _ks_bar.empty()
+
+if "signal_metrics" in st.session_state:
+    _ks_metrics = st.session_state.signal_metrics
+    _ks_stats = st.session_state.get("signal_stats", {})
+    _ks_scanned_tf = st.session_state.get("signal_time_frame", ks_time_frame)
+    if _ks_stats.get("ok", 0) == 0:
+        st.warning("本次掃描沒有取得任何股票資料（可能被 Yahoo 限流），請稍後再試。")
+    else:
+        _ks_date = _ks_stats.get("data_date") or "—"
+        st.caption(
+            f"{st.session_state.get('signal_scope', '全市場')}掃描"
+            f"｜{_ks_scanned_tf}K強訊號｜涵蓋 {_ks_stats.get('total', 0)} 檔，"
+            f"成功 {_ks_stats.get('ok', 0)} 檔，失敗/資料不足 "
+            f"{_ks_stats.get('failed', 0)} 檔｜資料日期：{_ks_date}"
+        )
+        if _ks_stats.get("lagging"):
+            st.caption(
+                f"⚠️ {_ks_stats['lagging']} 檔資料日期落後 {_ks_date}、"
+                "已排除不列入（避免把舊資料當最新訊號），名單為下限。")
+        if _ks_scanned_tf != ks_time_frame:
+            st.caption(
+                f"目前顯示為{_ks_scanned_tf}K掃描結果；已切換到{ks_time_frame}K，"
+                "請按「開始K線強訊號掃描」重新掃描。")
+        _ks_intraday_info = st.session_state.get("signal_intraday") or {}
+        if _ks_intraday_info.get("applied"):
+            st.caption(
+                f"⚡ 盤中即時價掃描｜報價時間 {_ks_intraday_info.get('trade_date')} "
+                f"{_ks_intraday_info.get('quote_time')}（{_ks_intraday_info.get('source') or '即時價'}，"
+                f"套用 {_ks_stats.get('intraday_applied', 0)} 檔）；"
+                "日/週/月形成中訊號會隨即時價跳動。"
+            )
+        elif _ks_intraday_info.get("message"):
+            st.caption(_ks_intraday_info["message"])
+        _ks_universe = st.session_state.get("signal_universe_status") or {}
+        if _ks_universe and not _ks_universe.get("complete"):
+            st.warning(f"⚠️ {_ks_universe.get('message', '清單不完整')}；"
+                       "結果不完整，請稍後重新掃描。")
+
+        _ks_result = filter_strong_signals(
+            _ks_metrics,
+            direction=ks_direction,
+            min_score=int(ks_min_score),
+            max_bars=int(ks_max_bars),
+            exclude_financial=bool(ks_exclude_fin),
+            min_avg_vol=500 if ks_min_avg_vol else 0,
+            only_confirmed=bool(ks_only_confirmed),
+        )
+        st.markdown(
+            f"### {_ks_scanned_tf}K強訊號結果：{len(_ks_result)} 檔")
+        if _ks_result.empty:
+            st.info(
+                "沒有符合條件的股票。可放寬最低分數、新鮮度（最近10根）、"
+                "方向改兩者，或關閉均量/排除金融股/只看已確認再看"
+                "（不用重新掃描）；資料日期落後、歷史不足（日K少於 80 個"
+                "交易日或週/月K棒少於 30 根）者不在掃描結果內。"
+            )
+        else:
+            _ks_cols = [
+                "代號", "名稱", "產業", "現價", "方向", "分數",
+                "觸發原因", "幾根前", "訊號日期", "狀態", "20日均量(張)",
+            ]
+            st.dataframe(
+                _ks_result[_ks_cols],
+                width="stretch",
+                hide_index=True,
+                column_config={
+                    "分數": st.column_config.ProgressColumn(
+                        "分數", min_value=0, max_value=7, format="%d"),
+                },
+            )
+            st.download_button(
+                "⬇️ 下載K線強訊號結果 CSV",
+                data=_ks_result[_ks_cols + ["ticker", "資料日期"]]
+                .to_csv(index=False).encode("utf-8-sig"),
+                file_name=f"strong_signals_{_ks_scanned_tf}_{_ks_date}.csv",
+                mime="text/csv",
+                key="ks_csv_btn",
+            )
+            _render_pick_buttons(
+                _ks_result.reset_index(drop=True),
+                "strong_signal",
+                [
+                    f"{row['代號']} {row['名稱']}（{row['方向']} "
+                    f"{row['分數']}分，{row['幾根前']}根前，{row['狀態']}）"
+                    for _, row in _ks_result.iterrows()
                 ],
             )
