@@ -1,4 +1,4 @@
-# app3.py（更新版，同步至網站 v1.18.0，不含 v1.9 影子追蹤）
+# app3.py（更新版，同步至網站 v1.18.1，不含 v1.9 影子追蹤）
 # 以你原本的 app3.py 為基礎，新增：
 # 1. 「低基期盤整篩選」：全市場/追蹤清單、盤整年數 N 可調、準備起漲分數
 # 2. 篩選目的選單：保守找低基期 / 平衡（位置40、均量1000、位階TL以下）/
@@ -41,7 +41,9 @@
 # 24. v1.18.0 🔺 K線強訊號：全市場/僅追蹤清單掃主畫面三角形
 #     強訊號（分數 5–7），日/週/月週期（預設週）、方向/最低分數/
 #     新鮮度/均量/排除金融股/只看已確認（預設關）/盤中即時價開關，
-#     形成中/已確認標示，不寫每日快照
+#     形成中/已確認標示，不寫每日快照。v1.18.1 一次掃描同時算
+#     日/週/月三週期，切換週期即時套用不用重新掃描；切換範圍
+#     （全市場/僅追蹤清單）仍需重新掃描並註明
 # 註：v1.15.1 為網站版 screener 模組快取修復，app3 單檔無此問題、無需同步。
 # 註：v1.9 影子追蹤（保守版/量增封頂版對照分數）未同步，僅網站測試；
 #     快照表頭維持 14 欄相容網站版，app3 新快照影子欄留空、舊值透傳保留。
@@ -2510,7 +2512,7 @@ def filter_oversold(metrics_df, min_slope_ann=0.0, max_z=-1.0,
 
 
 # ==================================================
-# 🔺 K線強訊號（v1.18.0 同步）
+# 🔺 K線強訊號（v1.18.0 同步；v1.18.1 一次掃描算三週期同步）
 # 沿用主畫面三角形訊號定義（與主畫面 get_stock_data 同一套公式，
 # 不自創）：買進三觸發（剛站上快線紅K／MACD金叉／KD低檔金叉
 # KK前根<20）、賣出鏡像；分數 0-7（均線排列3＋快線斜率連2根1
@@ -2663,28 +2665,22 @@ def _signal_bar_status(time_frame, bar_label, data_date, intraday):
     return "已確認"
 
 
-def analyze_signal_ticker(df, time_frame, intraday=False,
-                          max_bars_ago=SIGNAL_MAX_BARS_AGO):
-    """單檔強訊號列（最近 max_bars_ago+1 根內的強買/強賣，分數>=5）。
+def _signal_daily_base(df):
+    """單檔日K前處理 + 判讀卡共用欄位（與週期無關，只算一次）。
 
-    回傳 (rows, data_date)：rows 為 dict list（可能 0 列），
-    data_date 為日K最後一根日期字串（資料不足回 (None, None)）。
-    判讀卡共用欄位（MA20/60/240、RSI14、MACD柱、前60日高點等）
-    以日K計算，與強勢/月K metrics 同定義。
+    回傳 (daily, base, data_date)，資料不足回 (None, None, None)。
+    base 含現價/均量/五線譜位階與 _daily_trend_fields。
     """
     if df is None or len(df) == 0:
-        return None, None
+        return None, None, None
     daily = df.dropna(subset=["Close"]).sort_index()
     daily = daily[daily["Close"] > 0]
     if len(daily) < 80:
-        return None, None
+        return None, None, None
     # 只需約 6 年（月K約 72 根暖機）；更長歷史修剪加速全市場計算，
     # MACD/KD ewm 暖機差異可忽略
     daily = daily.tail(1750)
     data_date = pd.Timestamp(daily.index[-1]).strftime("%Y-%m-%d")
-    bars = compute_kline_signals(daily, time_frame)
-    if bars is None or len(bars) == 0:
-        return None, None
     close = daily["Close"].astype(float)
     price = float(close.iloc[-1])
     avg_vol_20 = (float(daily["Volume"].astype(float).tail(20).mean()) / 1000
@@ -2717,6 +2713,16 @@ def analyze_signal_ticker(df, time_frame, intraday=False,
         "資料日期": data_date,
         **_daily_trend_fields(daily),
     }
+    return daily, base, data_date
+
+
+def _signal_rows_for_time_frame(daily, base, data_date, time_frame,
+                                intraday=False,
+                                max_bars_ago=SIGNAL_MAX_BARS_AGO):
+    """單檔單週期強訊號列；該週期K棒不足回 None（與 v1.18.0 相同）。"""
+    bars = compute_kline_signals(daily, time_frame)
+    if bars is None or len(bars) == 0:
+        return None
     rows = []
     n_bars = len(bars)
     for bars_ago in range(0, min(max_bars_ago, n_bars - 1) + 1):
@@ -2741,12 +2747,62 @@ def analyze_signal_ticker(df, time_frame, intraday=False,
                     "訊號日期": pd.Timestamp(bar_label).strftime("%Y-%m-%d"),
                     "狀態": status,
                 })
+    return rows
+
+
+def analyze_signal_ticker(df, time_frame, intraday=False,
+                          max_bars_ago=SIGNAL_MAX_BARS_AGO):
+    """單檔強訊號列（最近 max_bars_ago+1 根內的強買/強賣，分數>=5）。
+
+    回傳 (rows, data_date)：rows 為 dict list（可能 0 列），
+    data_date 為日K最後一根日期字串（資料不足回 (None, None)）。
+    判讀卡共用欄位（MA20/60/240、RSI14、MACD柱、前60日高點等）
+    以日K計算，與強勢/月K metrics 同定義。
+    """
+    daily, base, data_date = _signal_daily_base(df)
+    if daily is None:
+        return None, None
+    rows = _signal_rows_for_time_frame(
+        daily, base, data_date, time_frame, intraday=intraday,
+        max_bars_ago=max_bars_ago)
+    if rows is None:
+        return None, None
     return rows, data_date
 
 
-def signal_metrics_from_histories(stock_list, histories, time_frame,
+def analyze_signal_ticker_all_time_frames(
+        df, intraday=False, max_bars_ago=SIGNAL_MAX_BARS_AGO):
+    """單檔日/週/月三週期強訊號列（v1.18.1：一次掃描算三週期，
+    切換週期不用重新掃描）。共用同一份日K與判讀卡欄位，只算一次。
+
+    回傳 (rows, data_date, ok_time_frames)：rows 含三週期列（以
+    「週期」欄區分）；ok_time_frames 為該檔K棒足夠、可判讀的週期
+    set（週/月歷史不足者不在內，該週期無列）。日K資料不足
+    （<80 交易日）回 (None, None, set())。
+    """
+    daily, base, data_date = _signal_daily_base(df)
+    if daily is None:
+        return None, None, set()
+    rows, ok_time_frames = [], set()
+    for time_frame in SIGNAL_MA_PARAMS:
+        tf_rows = _signal_rows_for_time_frame(
+            daily, base, data_date, time_frame, intraday=intraday,
+            max_bars_ago=max_bars_ago)
+        if tf_rows is None:
+            continue
+        ok_time_frames.add(time_frame)
+        rows.extend(tf_rows)
+    return rows, data_date, ok_time_frames
+
+
+def signal_metrics_from_histories(stock_list, histories, time_frame=None,
                                   intraday_quotes=None):
     """K線強訊號版：用已下載歷史（+可選盤中即時 bar）計算強訊號列。
+
+    time_frame=None（v1.18.1 預設）：一次同時算日/週/月三週期，
+    列以「週期」欄區分，切換週期即時過濾不用重新掃描；stats 另含
+    by_time_frame（各週期 ok/failed，週/月K棒不足者該週期計 failed）。
+    指定 time_frame 時行為與 v1.18.0 相同（只算該週期）。
 
     資料新鮮度：以全體成功檔的資料日期眾數為基準日，落後基準日
     的檔（Yahoo 單檔未更新）不列入結果、計入 stats["lagging"]，
@@ -2758,6 +2814,8 @@ def signal_metrics_from_histories(stock_list, histories, time_frame,
     failed = 0
     applied = 0
     ok = 0
+    by_time_frame = {tf: {"ok": 0, "failed": 0}
+                     for tf in SIGNAL_MA_PARAMS}
     for stock in stock_list:
         df = histories.get(stock["ticker"])
         if df is None:
@@ -2772,18 +2830,28 @@ def signal_metrics_from_histories(stock_list, histories, time_frame,
                 applied += 1
                 intraday_applied = True
         try:
-            rows, data_date = analyze_signal_ticker(
-                df, time_frame, intraday=intraday_applied)
+            if time_frame is None:
+                rows, data_date, ok_tfs = (
+                    analyze_signal_ticker_all_time_frames(
+                        df, intraday=intraday_applied))
+            else:
+                rows, data_date = analyze_signal_ticker(
+                    df, time_frame, intraday=intraday_applied)
+                ok_tfs = {time_frame} if rows is not None else set()
         except Exception:
-            rows, data_date = None, None
+            rows, data_date, ok_tfs = None, None, set()
         if rows is None:
             failed += 1
             continue
         ok += 1
+        for tf in ok_tfs:
+            by_time_frame[tf]["ok"] += 1
         per_stock.append((stock, rows, data_date, intraday_applied))
+    for tf in by_time_frame:
+        by_time_frame[tf]["failed"] = len(stock_list) - by_time_frame[tf]["ok"]
     stats = {"total": len(stock_list), "ok": ok, "failed": failed,
              "intraday_applied": applied, "lagging": 0,
-             "data_date": None}
+             "data_date": None, "by_time_frame": by_time_frame}
     if not per_stock:
         return pd.DataFrame(), stats
     dates = pd.Series([d for _, _, d, _ in per_stock])
@@ -2808,15 +2876,19 @@ def signal_metrics_from_histories(stock_list, histories, time_frame,
 
 def filter_strong_signals(metrics_df, direction="強買進", min_score=5,
                           max_bars=1, exclude_financial=True,
-                          min_avg_vol=500, only_confirmed=False):
-    """依開關過濾強訊號列：方向/最低分數/新鮮度（最近 max_bars 根，
+                          min_avg_vol=500, only_confirmed=False,
+                          time_frame=None):
+    """依開關過濾強訊號列：週期/方向/最低分數/新鮮度（最近 max_bars 根，
     含最新一根）/排除金融股/20日均量下限/只看已確認。
     依分數高、幾根前小、均量大排序。空結果回傳空 DataFrame 不報錯。
     所有條件都對應介面可見控制，沒有隱藏排除。"""
     if metrics_df is None or metrics_df.empty:
         return pd.DataFrame(columns=list(metrics_df.columns)
                             if metrics_df is not None else [])
-    out = metrics_df[metrics_df["分數"] >= int(min_score)]
+    out = metrics_df
+    if time_frame is not None and "週期" in out.columns:
+        out = out[out["週期"] == time_frame]
+    out = out[out["分數"] >= int(min_score)]
     if direction in ("強買進", "強賣出"):
         out = out[out["方向"] == direction]
     out = out[out["幾根前"] < int(max_bars)]
@@ -7373,12 +7445,14 @@ if "oversold_metrics" in st.session_state:
 
 
 # ==================================================
-# 🔺 K線強訊號（v1.18.0 同步）
+# 🔺 K線強訊號（v1.18.0 同步；v1.18.1 一次掃描算三週期同步）
 # 全市場掃主畫面三角形強訊號（分數 5-7），日/週/月三週期。
 # 訊號定義沿用主畫面（買進三觸發/賣出鏡像、0-7分），以 6 年
 # 歷史計算（月K MA24+MACD/KD 暖機；主畫面回測年數不同時訊號
 # 可能略有差異）。週/月未收完標「形成中」，只看已確認可開關
-# （預設關）。不寫每日快照。
+# （預設關）。一次掃描同時算日/週/月三週期（共用同一份歷史），
+# 切換週期即時套用不用重新掃描；切換範圍（全市場/僅追蹤清單）
+# 母體不同、仍需重新掃描。不寫每日快照。
 # ==================================================
 st.divider()
 st.markdown("## 🔺 K線強訊號")
@@ -7387,8 +7461,9 @@ st.caption(
     "快線紅K／MACD金叉／KD低檔金叉，賣出為鏡像；MA 日10/20/60、"
     "週13/26/52、月6/12/24。以 6 年歷史計算（月K暖機需要；主畫面回測"
     "年數不同時訊號可能略有差異）。週/月K未收完的最新一根標「形成中"
-    "（未收完，可能消失）」，已收完標「已確認」；切換方向/分數/新鮮度/"
-    "開關即時套用不用重新掃描，切換週期或範圍需重新掃描。"
+    "（未收完，可能消失）」，已收完標「已確認」；一次掃描同時算日/週/月"
+    "三週期，切換週期/方向/分數/新鮮度/開關即時套用不用重新掃描，"
+    "切換範圍需重新掃描。"
 )
 
 ks_col1, ks_col2, ks_col3 = st.columns(3)
@@ -7481,7 +7556,9 @@ if st.button("🔺 開始K線強訊號掃描", type="primary", key="ks_scan_btn"
         _ks_dfs = []
         _ks_stats = {"total": len(_ks_tuples), "ok": 0, "failed": 0,
                      "intraday_applied": 0, "lagging": 0,
-                     "data_date": None}
+                     "data_date": None,
+                     "by_time_frame": {tf: {"ok": 0, "failed": 0}
+                                       for tf in ("日", "週", "月")}}
         try:
             for _start in range(0, len(_ks_tuples), 200):
                 _chunk = _ks_tuples[_start:_start + 200]
@@ -7492,9 +7569,11 @@ if st.button("🔺 開始K線強訊號掃描", type="primary", key="ks_scan_btn"
                      "industry": i}
                     for c, n, tk, m, i in _chunk
                 ]
+                # 一次算日/週/月三週期（共用同一份 6 年歷史），
+                # 切換週期即時過濾、不用重新掃描
                 _chunk_df, _chunk_stats = (
                     signal_metrics_from_histories(
-                        _chunk_list, _histories, ks_time_frame,
+                        _chunk_list, _histories,
                         intraday_quotes=_ks_quotes))
                 if not _chunk_df.empty:
                     _ks_dfs.append(_chunk_df)
@@ -7502,6 +7581,11 @@ if st.button("🔺 開始K線強訊號掃描", type="primary", key="ks_scan_btn"
                 _ks_stats["failed"] += _chunk_stats["failed"]
                 _ks_stats["intraday_applied"] += _chunk_stats["intraday_applied"]
                 _ks_stats["lagging"] += _chunk_stats["lagging"]
+                for _tf, _tf_stats in _chunk_stats.get(
+                        "by_time_frame", {}).items():
+                    _ks_stats["by_time_frame"][_tf]["ok"] += _tf_stats["ok"]
+                    _ks_stats["by_time_frame"][_tf]["failed"] += (
+                        _tf_stats["failed"])
                 if _chunk_stats.get("data_date"):
                     _ks_stats["data_date"] = max(
                         _ks_stats["data_date"] or "",
@@ -7516,7 +7600,6 @@ if st.button("🔺 開始K線強訊號掃描", type="primary", key="ks_scan_btn"
             )
             st.session_state.signal_stats = _ks_stats
             st.session_state.signal_scope = ks_scope
-            st.session_state.signal_time_frame = ks_time_frame
             st.session_state.signal_universe_status = _ks_universe_status
             if (_ks_intraday_info["applied"]
                     and _ks_stats["intraday_applied"] == 0):
@@ -7531,25 +7614,28 @@ if st.button("🔺 開始K線強訊號掃描", type="primary", key="ks_scan_btn"
 if "signal_metrics" in st.session_state:
     _ks_metrics = st.session_state.signal_metrics
     _ks_stats = st.session_state.get("signal_stats", {})
-    _ks_scanned_tf = st.session_state.get("signal_time_frame", ks_time_frame)
+    _ks_tf_stats = (_ks_stats.get("by_time_frame") or {}).get(
+        ks_time_frame, _ks_stats)
     if _ks_stats.get("ok", 0) == 0:
         st.warning("本次掃描沒有取得任何股票資料（可能被 Yahoo 限流），請稍後再試。")
     else:
         _ks_date = _ks_stats.get("data_date") or "—"
         st.caption(
             f"{st.session_state.get('signal_scope', '全市場')}掃描"
-            f"｜{_ks_scanned_tf}K強訊號｜涵蓋 {_ks_stats.get('total', 0)} 檔，"
-            f"成功 {_ks_stats.get('ok', 0)} 檔，失敗/資料不足 "
-            f"{_ks_stats.get('failed', 0)} 檔｜資料日期：{_ks_date}"
+            f"｜日/週/月三週期｜涵蓋 {_ks_stats.get('total', 0)} 檔，"
+            f"{ks_time_frame}K成功 {_ks_tf_stats.get('ok', 0)} 檔，"
+            f"失敗/資料不足 {_ks_tf_stats.get('failed', 0)} 檔"
+            f"｜資料日期：{_ks_date}"
         )
         if _ks_stats.get("lagging"):
             st.caption(
                 f"⚠️ {_ks_stats['lagging']} 檔資料日期落後 {_ks_date}、"
                 "已排除不列入（避免把舊資料當最新訊號），名單為下限。")
-        if _ks_scanned_tf != ks_time_frame:
+        if st.session_state.get("signal_scope") != ks_scope:
             st.caption(
-                f"目前顯示為{_ks_scanned_tf}K掃描結果；已切換到{ks_time_frame}K，"
-                "請按「開始K線強訊號掃描」重新掃描。")
+                f"目前顯示為{st.session_state.get('signal_scope')}掃描結果；"
+                f"已切換到{ks_scope}，請按「開始K線強訊號掃描」重新掃描"
+                "（切換週期不用重新掃描）。")
         _ks_intraday_info = st.session_state.get("signal_intraday") or {}
         if _ks_intraday_info.get("applied"):
             st.caption(
@@ -7573,9 +7659,10 @@ if "signal_metrics" in st.session_state:
             exclude_financial=bool(ks_exclude_fin),
             min_avg_vol=500 if ks_min_avg_vol else 0,
             only_confirmed=bool(ks_only_confirmed),
+            time_frame=ks_time_frame,
         )
         st.markdown(
-            f"### {_ks_scanned_tf}K強訊號結果：{len(_ks_result)} 檔")
+            f"### {ks_time_frame}K強訊號結果：{len(_ks_result)} 檔")
         if _ks_result.empty:
             st.info(
                 "沒有符合條件的股票。可放寬最低分數、新鮮度（最近10根）、"
@@ -7601,7 +7688,7 @@ if "signal_metrics" in st.session_state:
                 "⬇️ 下載K線強訊號結果 CSV",
                 data=_ks_result[_ks_cols + ["ticker", "資料日期"]]
                 .to_csv(index=False).encode("utf-8-sig"),
-                file_name=f"strong_signals_{_ks_scanned_tf}_{_ks_date}.csv",
+                file_name=f"strong_signals_{ks_time_frame}_{_ks_date}.csv",
                 mime="text/csv",
                 key="ks_csv_btn",
             )
